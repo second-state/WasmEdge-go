@@ -291,6 +291,7 @@ Features:
   * `InitWASINN`
   * experimental `Executor` hooks that run before and after host functions
 * Updated Bazel (`MODULE.bazel`) and the GitHub Actions CI to Go 1.27 and WasmEdge 0.18.1. Bazel checks the SHA256 of the C SDK archive for each platform.
+* Added the official runnable examples under `./examples`: `fibonacci`, `aot_compile`, `run_modes`, `host_func`, `linear_memory`, `externref`, `wasi`, `threads`, and `async_cancel`. They replace the external `WasmEdge-go-examples` repository.
 
 ### v0.14.0 (2025-02-14)
 

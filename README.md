@@ -124,6 +124,26 @@ its deadline:
 
 Before the binding frees resources, it waits until the native code completes.
 
+## Examples
+
+The [`./examples`](./examples/README.md) directory contains self-contained examples that you can run:
+
+- [`examples/fibonacci`](./examples/fibonacci/main.go) — Call a WebAssembly function, and get a typed result with a generic method of `Value`
+- [`examples/aot_compile`](./examples/aot_compile/main.go) — Compile a module ahead of time (AOT), and run it in `RunModeAOT`
+- [`examples/run_modes`](./examples/run_modes/main.go) — Run the same module in the interpreter, JIT, and lazy JIT run modes
+- [`examples/host_func`](./examples/host_func/main.go) — Write host functions as Go closures, and get their Go `error` back through the guest code
+- [`examples/linear_memory`](./examples/linear_memory/main.go) — Write bytes to WebAssembly linear memory, change them in place with guest code, and read them back
+- [`examples/externref`](./examples/externref/main.go) — Pass opaque Go structs through WebAssembly as `externref` values
+- [`examples/wasi`](./examples/wasi/main.go) — Give WASI command-line arguments and environment variables to a module, and capture its output through a pipe
+- [`examples/threads`](./examples/threads/main.go) — Do atomic operations on a shared WebAssembly memory from more than one goroutine
+- [`examples/async_cancel`](./examples/async_cancel/main.go) — Stop a long call with `context.WithTimeout`, or with a cost limit
+
+To run an example, use this command in the root directory of the repository:
+
+```bash
+go run ./examples/fibonacci
+```
+
 ## Key Design Highlights
 
 - **Deterministic `io.Closer` and a GC Safety Net**: Each owned resource has a `Close() error` method. You can call it more than one time, and from more than one goroutine. If the program does not close a resource, `runtime.AddCleanup` frees it. A borrowed handle keeps its Go owner alive. Examples are the results of `VM.ActiveModule`, `Module.FindMemory`, and `ASTModule.Imports`.

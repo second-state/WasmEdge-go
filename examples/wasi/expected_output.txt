@@ -1,0 +1,1 @@
+argc=3 exit=0 stdout="Hello from WASI on WasmEdge 0.18.1!"
