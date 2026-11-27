@@ -1,0 +1,12 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "sigtest",
+    srcs = [
+        "doc.go",
+        "sigtest.go",
+    ],
+    cgo = True,
+    importpath = "github.com/second-state/WasmEdge-go/wasmedge/internal/sigtest",
+    visibility = ["//wasmedge:__subpackages__"],
+)
