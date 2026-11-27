@@ -1,0 +1,3 @@
+interpreter fib(25) = 75025
+jit fib(25) = 75025
+lazy-jit fib(25) = 75025
