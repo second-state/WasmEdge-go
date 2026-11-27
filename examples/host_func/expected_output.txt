@@ -1,0 +1,2 @@
+compute_total(2000) = 2100 (audited=[2100])
+caught expected Go host error: amount must be non-negative
