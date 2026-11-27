@@ -1,65 +1,125 @@
 package wasmedge
 
-// #include <wasmedge/wasmedge.h>
-// #include <stdlib.h>
+// #include "shims.h"
 import "C"
-import "unsafe"
+import (
+	"runtime"
+	"sync"
+	"unsafe"
+)
 
+// pluginMu orders the calls that load plugins against some native calls.
+// Native code adds a plugin to its list under its own lock. But these native
+// calls walk the list without that lock:
+//   - the call that lists the plugins
+//   - the creation of a VM, which registers the modules of the plugins
+//   - the cleanup of a VM, which also registers these modules
+//
+// pluginMu also orders InitWASINN against the creation of plugin modules.
+// InitWASINN rewrites options of the wasi_nn plugin, and the creation of a
+// plugin module reads these options.
+var pluginMu sync.RWMutex
+
+// Plugin wraps a globally loaded WasmEdge_PluginContext.
 type Plugin struct {
-	_inner *C.WasmEdge_PluginContext
-	_own   bool
+	ptr *C.WasmEdge_PluginContext
 }
 
-func LoadPluginDefaultPaths() {
+// LoadPluginsDefaultPaths loads WasmEdge plugins from the standard search
+// paths. These paths include WASMEDGE_PLUGIN_PATH.
+func LoadPluginsDefaultPaths() {
+	pluginMu.Lock()
+	defer pluginMu.Unlock()
 	C.WasmEdge_PluginLoadWithDefaultPaths()
 }
 
-func LoadPluginFromPath(name string) {
-	cpath := C.CString(name)
+// LoadPluginFromPath loads a plugin library file or directory at path.
+func LoadPluginFromPath(path string) error {
+	cpath, err := newCheckedCString(path, "path")
+	if err != nil {
+		return err
+	}
 	defer C.free(unsafe.Pointer(cpath))
+	pluginMu.Lock()
+	defer pluginMu.Unlock()
 	C.WasmEdge_PluginLoadFromPath(cpath)
+	return nil
 }
 
-func ListPlugins() []string {
-	pluginlen := C.WasmEdge_PluginListPluginsLength()
-	cnames := make([]C.WasmEdge_String, int(pluginlen))
-	if int(pluginlen) > 0 {
-		C.WasmEdge_PluginListPlugins(&cnames[0], pluginlen)
-	}
-	names := make([]string, int(pluginlen))
-	for i := 0; i < int(pluginlen); i++ {
-		names[i] = fromWasmEdgeString(cnames[i])
-	}
-	return names
+// PluginNames returns the names of all currently loaded WasmEdge plugins.
+func PluginNames() []string {
+	pluginMu.RLock()
+	defer pluginMu.RUnlock()
+	n := C.WasmEdge_PluginListPluginsLength()
+	return collectStrings(n, func(buf *C.WasmEdge_String, l C.uint32_t) C.uint32_t {
+		return C.WasmEdge_PluginListPlugins(buf, l)
+	})
 }
 
-func FindPlugin(name string) *Plugin {
-	cname := toWasmEdgeStringWrap(name)
-	cinst := C.WasmEdge_PluginFind(cname)
-	if cinst == nil {
+// FindPlugin finds a loaded [*Plugin] by name or returns [ErrNotFound].
+func FindPlugin(name string) (*Plugin, error) {
+	cname, cnameLen, err := goStringPtrAndLen(name)
+	if err != nil {
+		return nil, err
+	}
+	ptr := C.wasmedgego_PluginFind(cname, cnameLen)
+	runtime.KeepAlive(name)
+	if ptr == nil {
+		return nil, ErrNotFound
+	}
+	return &Plugin{ptr: ptr}, nil
+}
+
+// InitWASINN configures WASI-NN model preloads. Call it after you load the
+// wasi_nn plugin and before you instantiate its module.
+func InitWASINN(preloads ...string) error {
+	cpre, err := newCStringArray(preloads, "preloads")
+	if err != nil {
+		return err
+	}
+	defer cpre.free()
+	pluginMu.Lock()
+	defer pluginMu.Unlock()
+	C.WasmEdge_PluginInitWASINN(cpre.ptr(), cpre.len())
+	return nil
+}
+
+// Name returns the plugin's registered name.
+func (p *Plugin) Name() string {
+	if p == nil || p.ptr == nil {
+		return ""
+	}
+	return fromWasmEdgeString(C.WasmEdge_PluginGetPluginName(p.ptr))
+}
+
+// ModuleNames lists all host module templates that the plugin provides.
+func (p *Plugin) ModuleNames() []string {
+	if p == nil || p.ptr == nil {
 		return nil
 	}
-	return &Plugin{_inner: cinst, _own: false}
+	n := C.WasmEdge_PluginListModuleLength(p.ptr)
+	return collectStrings(n, func(buf *C.WasmEdge_String, l C.uint32_t) C.uint32_t {
+		return C.WasmEdge_PluginListModule(p.ptr, buf, l)
+	})
 }
 
-func (self *Plugin) ListModule() []string {
-	modlen := C.WasmEdge_PluginListModuleLength(self._inner)
-	cnames := make([]C.WasmEdge_String, int(modlen))
-	if int(modlen) > 0 {
-		C.WasmEdge_PluginListModule(self._inner, &cnames[0], modlen)
+// CreateModule instantiates an owned [*Module] from the plugin by module name.
+func (p *Plugin) CreateModule(modName string) (*Module, error) {
+	if p == nil || p.ptr == nil {
+		return nil, ErrClosed
 	}
-	names := make([]string, int(modlen))
-	for i := 0; i < int(modlen); i++ {
-		names[i] = fromWasmEdgeString(cnames[i])
+	cname, cnameLen, err := goStringPtrAndLen(modName)
+	if err != nil {
+		return nil, err
 	}
-	return names
-}
-
-func (self *Plugin) CreateModule(name string) *Module {
-	cname := toWasmEdgeStringWrap(name)
-	cinst := C.WasmEdge_PluginCreateModule(self._inner, cname)
-	if cinst == nil {
-		return nil
+	pluginMu.RLock()
+	mPtr := C.wasmedgego_PluginCreateModule(p.ptr, cname, cnameLen)
+	pluginMu.RUnlock()
+	runtime.KeepAlive(modName)
+	if mPtr == nil {
+		return nil, ErrNotFound
 	}
-	return &Module{_inner: cinst, _own: true}
+	m := newOwnedModule(mPtr)
+	m.host = true
+	return m, nil
 }

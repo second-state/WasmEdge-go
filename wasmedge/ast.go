@@ -1,379 +1,811 @@
 package wasmedge
 
-// #include <wasmedge/wasmedge.h>
+// #include "shims.h"
 import "C"
-
-type ExternType C.enum_WasmEdge_ExternalType
-
-const (
-	ExternType_Function = ExternType(C.WasmEdge_ExternalType_Function)
-	ExternType_Table    = ExternType(C.WasmEdge_ExternalType_Table)
-	ExternType_Memory   = ExternType(C.WasmEdge_ExternalType_Memory)
-	ExternType_Global   = ExternType(C.WasmEdge_ExternalType_Global)
-	ExternType_Tag      = ExternType(C.WasmEdge_ExternalType_Tag)
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"unsafe"
 )
 
-type AST struct {
-	_inner *C.WasmEdge_ASTModuleContext
-	_own   bool
+// ErrWrongExternalType reports a request for a type descriptor that does not
+// match the external type of an import or export. For example, FunctionType
+// returns this error for a memory import or export.
+var ErrWrongExternalType = errors.New("wasmedge: external type mismatch")
+
+// ASTModule wraps WasmEdge_ASTModuleContext, which represents a parsed
+// WebAssembly AST.
+type ASTModule struct {
+	h cHandle[*C.WasmEdge_ASTModuleContext]
+	// inPlace orders native validation, which writes the module in place,
+	// against native code that reads it. Take it before you take any
+	// executor gate.
+	inPlace executionGate
+	// validated records a successful [Validator.Validate], which resolves
+	// the types that tag descriptors refer to.
+	validated atomic.Bool
+	// storesOnce and stores cache the result of storesReferencesOutside.
+	storesOnce sync.Once
+	stores     bool
+	// aot marks a module that an AOT loader parsed. Such a loader can omit
+	// the function bodies from the native AST. For this reason, aotSource
+	// keeps the source, if it is available, for serialization.
+	aot       bool
+	aotSource []byte
 }
 
+func deleteASTModule(ptr *C.WasmEdge_ASTModuleContext) {
+	C.WasmEdge_ASTModuleDelete(ptr)
+}
+
+// storesReferencesOutside reports whether the module of aPtr, which the caller
+// leases, can put a reference anywhere other than in itself. It scans the
+// binary that native code serializes the module to, once, unless the loader
+// scanned the binary that it parsed. A module that does not serialize counts
+// as one that can.
+func (a *ASTModule) storesReferencesOutside(aPtr *C.WasmEdge_ASTModuleContext) bool {
+	a.storesOnce.Do(func() {
+		wasm, err := serializeAST(aPtr)
+		a.stores = err != nil || storesReferencesOutside(wasm)
+	})
+	return a.stores
+}
+
+// keepAOTSource takes ownership of the original Wasm, which a loader with
+// legacyElements parsed. If a native library does not expose it,
+// storesReferencesOutside uses its usual scan.
+func (a *ASTModule) keepAOTSource(wasm []byte, legacyElements bool) {
+	a.aot, a.aotSource = true, wasm
+	if wasm != nil {
+		a.storesOnce.Do(func() { a.stores = storesReferencesOutsideAs(wasm, legacyElements) })
+	}
+}
+
+func serializeAST(aPtr *C.WasmEdge_ASTModuleContext) ([]byte, error) {
+	loader := C.WasmEdge_LoaderCreate(nil)
+	if loader == nil {
+		return nil, ErrAllocationFailed
+	}
+	defer C.WasmEdge_LoaderDelete(loader)
+	var cbytes C.WasmEdge_Bytes
+	if err := checkResult(C.WasmEdge_LoaderSerializeASTModule(loader, aPtr, &cbytes)); err != nil {
+		return nil, err
+	}
+	defer C.WasmEdge_BytesDelete(cbytes)
+	if cbytes.Length == 0 || cbytes.Buf == nil {
+		return nil, nil
+	}
+	return append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(cbytes.Buf)), int(cbytes.Length))...), nil
+}
+
+// read leases the module for native code that reads it. The lease waits for
+// a validation of the module. A host callback, whose caller can hold the
+// module, gets ErrWrongVMWorkflow instead of a wait.
+func (a *ASTModule) read() (*C.WasmEdge_ASTModuleContext, func(), error) {
+	return a.lease(nil, false)
+}
+
+// write leases the module for native code that writes it in place, such as
+// validation. The lease waits for the other uses of the module.
+func (a *ASTModule) write() (*C.WasmEdge_ASTModuleContext, func(), error) {
+	return a.lease(nil, true)
+}
+
+func (a *ASTModule) lease(ctx context.Context, write bool) (*C.WasmEdge_ASTModuleContext, func(), error) {
+	ptr, err := a.h.acquireRLock()
+	if err != nil {
+		return nil, nil, err
+	}
+	tryLock, unlock := a.inPlace.TryRLock, a.inPlace.RUnlock
+	if write {
+		tryLock, unlock = a.inPlace.TryLock, a.inPlace.Unlock
+	}
+	if inAnyCallback() {
+		if !tryLock() {
+			a.h.releaseRLock()
+			return nil, nil, fmt.Errorf("%w: in a host callback, using an ASTModule that a validation uses", ErrWrongVMWorkflow)
+		}
+	} else if err := a.inPlace.lockContext(ctx, write); err != nil {
+		a.h.releaseRLock()
+		return nil, nil, err
+	}
+	return ptr, func() {
+		unlock()
+		a.h.releaseRLock()
+	}, nil
+}
+
+func newOwnedASTModule(ptr *C.WasmEdge_ASTModuleContext) *ASTModule {
+	ast := &ASTModule{}
+	ast.h.initOwned(ast, ptr, deleteASTModule, func() { ast.aotSource = nil })
+	return ast
+}
+
+// Close releases the native WasmEdge_ASTModuleContext if the ASTModule owns
+// it. It returns [ErrResourceInUse] while a VM keeps the module. See
+// [VM.LoadAST].
+func (a *ASTModule) Close() error {
+	if a == nil {
+		return nil
+	}
+	return a.h.closeWith(deleteASTModule)
+}
+
+// Imports returns all import descriptors that the AST module declares.
+func (a *ASTModule) Imports() ([]*ImportType, error) {
+	ptr, release, err := a.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	n := C.WasmEdge_ASTModuleListImportsLength(ptr)
+	if n == 0 {
+		return nil, nil
+	}
+	cimps := make([]*C.WasmEdge_ImportTypeContext, int(n))
+	actual := C.WasmEdge_ASTModuleListImports(ptr, unsafe.SliceData(cimps), n)
+	cimps = cimps[:int(actual)]
+
+	out := make([]*ImportType, len(cimps))
+	for i, cimp := range cimps {
+		out[i] = &ImportType{ptr: cimp, ast: a}
+	}
+	return out, nil
+}
+
+// Exports returns all export descriptors that the AST module declares.
+func (a *ASTModule) Exports() ([]*ExportType, error) {
+	ptr, release, err := a.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	n := C.WasmEdge_ASTModuleListExportsLength(ptr)
+	if n == 0 {
+		return nil, nil
+	}
+	cexps := make([]*C.WasmEdge_ExportTypeContext, int(n))
+	actual := C.WasmEdge_ASTModuleListExports(ptr, unsafe.SliceData(cexps), n)
+	cexps = cexps[:int(actual)]
+
+	out := make([]*ExportType, len(cexps))
+	for i, cexp := range cexps {
+		out[i] = &ExportType{ptr: cexp, ast: a}
+	}
+	return out, nil
+}
+
+// FunctionType wraps WasmEdge_FunctionTypeContext, which describes the value
+// types of the parameters and results of a WebAssembly function.
 type FunctionType struct {
-	_inner *C.WasmEdge_FunctionTypeContext
-	_own   bool
+	h cHandle[*C.WasmEdge_FunctionTypeContext]
 }
 
-type TableType struct {
-	_inner *C.WasmEdge_TableTypeContext
-	_own   bool
+func deleteFunctionType(ptr *C.WasmEdge_FunctionTypeContext) {
+	C.WasmEdge_FunctionTypeDelete(ptr)
 }
 
-type MemoryType struct {
-	_inner *C.WasmEdge_MemoryTypeContext
-	_own   bool
-}
-
-type TagType struct {
-	_inner *C.WasmEdge_TagTypeContext
-	_own   bool
-}
-
-type GlobalType struct {
-	_inner *C.WasmEdge_GlobalTypeContext
-	_own   bool
-}
-
-type ImportType struct {
-	_inner *C.WasmEdge_ImportTypeContext
-	_ast   *C.WasmEdge_ASTModuleContext
-	_own   bool
-}
-
-type ExportType struct {
-	_inner *C.WasmEdge_ExportTypeContext
-	_ast   *C.WasmEdge_ASTModuleContext
-	_own   bool
-}
-
-func (self *AST) ListImports() []*ImportType {
-	if self._inner != nil {
-		var imptype []*ImportType
-		var cimptype []*C.WasmEdge_ImportTypeContext
-		ltypes := C.WasmEdge_ASTModuleListImportsLength(self._inner)
-		if uint(ltypes) > 0 {
-			imptype = make([]*ImportType, uint(ltypes))
-			cimptype = make([]*C.WasmEdge_ImportTypeContext, uint(ltypes))
-			C.WasmEdge_ASTModuleListImports(self._inner, &(cimptype[0]), ltypes)
-			for i, val := range cimptype {
-				imptype[i] = &ImportType{}
-				imptype[i]._inner = val
-				imptype[i]._ast = self._inner
-				imptype[i]._own = false
-			}
-			return imptype
-		}
+func newBorrowedFunctionType(ptr *C.WasmEdge_FunctionTypeContext, owner nativeViewOwner) *FunctionType {
+	if ptr == nil {
+		return nil
 	}
-	return nil
+	ft := &FunctionType{}
+	ft.h.initBorrowed(ptr, owner)
+	return ft
 }
 
-func (self *AST) ListExports() []*ExportType {
-	if self._inner != nil {
-		var exptype []*ExportType
-		var cexptype []*C.WasmEdge_ExportTypeContext
-		ltypes := C.WasmEdge_ASTModuleListExportsLength(self._inner)
-		if uint(ltypes) > 0 {
-			exptype = make([]*ExportType, uint(ltypes))
-			cexptype = make([]*C.WasmEdge_ExportTypeContext, uint(ltypes))
-			C.WasmEdge_ASTModuleListExports(self._inner, &(cexptype[0]), ltypes)
-			for i, val := range cexptype {
-				exptype[i] = &ExportType{}
-				exptype[i]._inner = val
-				exptype[i]._ast = self._inner
-				exptype[i]._own = false
-			}
-			return exptype
-		}
+// NewFunctionType creates an owned [*FunctionType] from parameter and result
+// types.
+func NewFunctionType(params, results []ValType) (*FunctionType, error) {
+	if uint64(len(params)) > math.MaxUint32 || uint64(len(results)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: signature arity exceeds uint32", ErrInvalidArgument)
 	}
-	return nil
-}
-
-func (self *AST) Release() {
-	if self._own {
-		C.WasmEdge_ASTModuleDelete(self._inner)
-	}
-	self._inner = nil
-	self._own = false
-}
-
-func NewFunctionType(params []*ValType, returns []*ValType) *FunctionType {
-	var cparams = make([]C.WasmEdge_ValType, len(params))
-	var creturns = make([]C.WasmEdge_ValType, len(returns))
-	for i, t := range params {
-		cparams[i] = t._inner
-	}
-	for i, t := range returns {
-		creturns[i] = t._inner
-	}
-	var ptrparams *C.WasmEdge_ValType = nil
-	var ptrreturns *C.WasmEdge_ValType = nil
+	var cparams []C.WasmEdge_ValType
+	var pParams *C.WasmEdge_ValType
 	if len(params) > 0 {
-		ptrparams = &(cparams[0])
+		cparams = make([]C.WasmEdge_ValType, len(params))
+		for i, vt := range params {
+			cparams[i] = vt.toC()
+		}
+		pParams = unsafe.SliceData(cparams)
 	}
-	if len(returns) > 0 {
-		ptrreturns = &(creturns[0])
+	var cresults []C.WasmEdge_ValType
+	var pResults *C.WasmEdge_ValType
+	if len(results) > 0 {
+		cresults = make([]C.WasmEdge_ValType, len(results))
+		for i, vt := range results {
+			cresults[i] = vt.toC()
+		}
+		pResults = unsafe.SliceData(cresults)
 	}
-	ftype := C.WasmEdge_FunctionTypeCreate(
-		ptrparams, C.uint32_t(len(params)),
-		ptrreturns, C.uint32_t(len(returns)))
-	if ftype == nil {
+
+	ptr := C.WasmEdge_FunctionTypeCreate(
+		pParams, C.uint32_t(len(params)),
+		pResults, C.uint32_t(len(results)),
+	)
+	runtime.KeepAlive(cparams)
+	runtime.KeepAlive(cresults)
+	if ptr == nil {
+		return nil, ErrAllocationFailed
+	}
+	ft := &FunctionType{}
+	ft.h.initOwned(ft, ptr, deleteFunctionType, nil)
+	return ft, nil
+}
+
+// Close releases the native WasmEdge_FunctionTypeContext if ft owns it.
+func (ft *FunctionType) Close() error {
+	if ft == nil {
 		return nil
 	}
-	return &FunctionType{_inner: ftype, _own: true}
+	return ft.h.closeWith(deleteFunctionType)
 }
 
-func (self *FunctionType) GetParametersLength() uint {
-	return uint(C.WasmEdge_FunctionTypeGetParametersLength(self._inner))
-}
-
-func (self *FunctionType) GetParameters() []*ValType {
-	if self._inner != nil {
-		var valtype []*ValType
-		var cvaltype []C.WasmEdge_ValType
-		ltypes := C.WasmEdge_FunctionTypeGetParametersLength(self._inner)
-		if uint(ltypes) > 0 {
-			valtype = make([]*ValType, uint(ltypes))
-			cvaltype = make([]C.WasmEdge_ValType, uint(ltypes))
-			C.WasmEdge_FunctionTypeGetParameters(self._inner, &(cvaltype[0]), ltypes)
-			for i, val := range cvaltype {
-				valtype[i]._inner = val
-			}
-			return valtype
-		}
+// ParamCount returns the number of parameters in the function signature.
+func (ft *FunctionType) ParamCount() (int, error) {
+	ptr, err := ft.h.acquireRLock()
+	if err != nil {
+		return 0, err
 	}
-	return nil
+	defer ft.h.releaseRLock()
+	return int(C.WasmEdge_FunctionTypeGetParametersLength(ptr)), nil
 }
 
-func (self *FunctionType) GetReturnsLength() uint {
-	return uint(C.WasmEdge_FunctionTypeGetReturnsLength(self._inner))
-}
-
-func (self *FunctionType) GetReturns() []*ValType {
-	if self._inner != nil {
-		var valtype []*ValType
-		var cvaltype []C.WasmEdge_ValType
-		ltypes := C.WasmEdge_FunctionTypeGetReturnsLength(self._inner)
-		if uint(ltypes) > 0 {
-			valtype = make([]*ValType, uint(ltypes))
-			cvaltype = make([]C.WasmEdge_ValType, uint(ltypes))
-			C.WasmEdge_FunctionTypeGetReturns(self._inner, &(cvaltype[0]), ltypes)
-			for i, val := range cvaltype {
-				valtype[i]._inner = val
-			}
-			return valtype
-		}
+// Params returns the parameter value types of the function signature.
+func (ft *FunctionType) Params() ([]ValType, error) {
+	ptr, err := ft.h.acquireRLock()
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	defer ft.h.releaseRLock()
+
+	n := C.WasmEdge_FunctionTypeGetParametersLength(ptr)
+	if n == 0 {
+		return nil, nil
+	}
+	cvals := make([]C.WasmEdge_ValType, int(n))
+	actual := C.WasmEdge_FunctionTypeGetParameters(ptr, unsafe.SliceData(cvals), n)
+	cvals = cvals[:int(actual)]
+	out := make([]ValType, len(cvals))
+	for i, cv := range cvals {
+		out[i] = valTypeFromC(cv)
+	}
+	return out, nil
 }
 
-func (self *FunctionType) Release() {
-	if self._own {
-		C.WasmEdge_FunctionTypeDelete(self._inner)
+// ResultCount returns the number of return values in the function signature.
+func (ft *FunctionType) ResultCount() (int, error) {
+	ptr, err := ft.h.acquireRLock()
+	if err != nil {
+		return 0, err
 	}
-	self._inner = nil
-	self._own = false
+	defer ft.h.releaseRLock()
+	return int(C.WasmEdge_FunctionTypeGetReturnsLength(ptr)), nil
 }
 
-func NewTableType(rtype *ValType, lim *Limit) *TableType {
-	climit := C.WasmEdge_Limit{
-		HasMax: C.bool(lim.hasmax),
-		Shared: C.bool(lim.shared),
-		Min:    C.uint32_t(lim.min),
-		Max:    C.uint32_t(lim.max),
+// Results returns the return value types of the function signature.
+func (ft *FunctionType) Results() ([]ValType, error) {
+	ptr, err := ft.h.acquireRLock()
+	if err != nil {
+		return nil, err
 	}
-	ttype := C.WasmEdge_TableTypeCreate(rtype._inner, climit)
-	if ttype == nil {
+	defer ft.h.releaseRLock()
+
+	n := C.WasmEdge_FunctionTypeGetReturnsLength(ptr)
+	if n == 0 {
+		return nil, nil
+	}
+	cvals := make([]C.WasmEdge_ValType, int(n))
+	actual := C.WasmEdge_FunctionTypeGetReturns(ptr, unsafe.SliceData(cvals), n)
+	cvals = cvals[:int(actual)]
+	out := make([]ValType, len(cvals))
+	for i, cv := range cvals {
+		out[i] = valTypeFromC(cv)
+	}
+	return out, nil
+}
+
+// TableType wraps WasmEdge_TableTypeContext.
+type TableType struct {
+	h cHandle[*C.WasmEdge_TableTypeContext]
+}
+
+func deleteTableType(ptr *C.WasmEdge_TableTypeContext) {
+	C.WasmEdge_TableTypeDelete(ptr)
+}
+
+func newBorrowedTableType(ptr *C.WasmEdge_TableTypeContext, owner nativeViewOwner) *TableType {
+	if ptr == nil {
 		return nil
 	}
-	return &TableType{_inner: ttype, _own: true}
+	tt := &TableType{}
+	tt.h.initBorrowed(ptr, owner)
+	return tt
 }
 
-func (self *TableType) GetRefType() *ValType {
-	return &ValType{_inner: C.WasmEdge_TableTypeGetRefType(self._inner)}
-}
-
-func (self *TableType) GetLimit() *Limit {
-	if self._inner != nil {
-		climit := C.WasmEdge_TableTypeGetLimit(self._inner)
-		return &Limit{
-			min:    uint(climit.Min),
-			max:    uint(climit.Max),
-			hasmax: bool(climit.HasMax),
-			shared: bool(climit.Shared),
-		}
+// NewTableType creates an owned [*TableType] with the given reference element
+// type and size [Limits]. WebAssembly has no shared tables, so `limits.Shared`
+// must be false. A table with 32-bit limits has at most 2^32-1 elements.
+func NewTableType(refType ValType, limits Limits) (*TableType, error) {
+	if !refType.IsRef() {
+		return nil, fmt.Errorf("%w: table element type %s is not a reference type", ErrInvalidArgument, refType)
 	}
-	return nil
+	if limits.Shared {
+		return nil, fmt.Errorf("%w: table limits cannot be shared", ErrInvalidArgument)
+	}
+	if !limits.Memory64 && (limits.Min > math.MaxUint32 || (limits.HasMax && limits.Max > math.MaxUint32)) {
+		return nil, fmt.Errorf("%w: a table with 32-bit limits has at most %d elements", ErrInvalidArgument, uint64(math.MaxUint32))
+	}
+	clim, err := limits.newCContext()
+	if err != nil {
+		return nil, err
+	}
+	defer C.WasmEdge_LimitDelete(clim)
+
+	ptr := C.WasmEdge_TableTypeCreate(refType.toC(), clim)
+	if ptr == nil {
+		return nil, ErrAllocationFailed
+	}
+	tt := &TableType{}
+	tt.h.initOwned(tt, ptr, deleteTableType, nil)
+	return tt, nil
 }
 
-func (self *TableType) Release() {
-	if self._own {
-		C.WasmEdge_TableTypeDelete(self._inner)
-	}
-	self._inner = nil
-	self._own = false
-}
-
-func NewMemoryType(lim *Limit) *MemoryType {
-	climit := C.WasmEdge_Limit{
-		HasMax: C.bool(lim.hasmax),
-		Shared: C.bool(lim.shared),
-		Min:    C.uint32_t(lim.min),
-		Max:    C.uint32_t(lim.max),
-	}
-	mtype := C.WasmEdge_MemoryTypeCreate(climit)
-	if mtype == nil {
+// Close releases the native WasmEdge_TableTypeContext if tt owns it.
+func (tt *TableType) Close() error {
+	if tt == nil {
 		return nil
 	}
-	return &MemoryType{_inner: mtype, _own: true}
+	return tt.h.closeWith(deleteTableType)
 }
 
-func (self *MemoryType) GetLimit() *Limit {
-	if self._inner != nil {
-		climit := C.WasmEdge_MemoryTypeGetLimit(self._inner)
-		return &Limit{
-			min:    uint(climit.Min),
-			max:    uint(climit.Max),
-			hasmax: bool(climit.HasMax),
-			shared: bool(climit.Shared),
-		}
+// RefType returns the reference [ValType] stored in the table.
+func (tt *TableType) RefType() (ValType, error) {
+	ptr, err := tt.h.acquireRLock()
+	if err != nil {
+		return ValType{}, err
 	}
-	return nil
+	defer tt.h.releaseRLock()
+	return valTypeFromC(C.WasmEdge_TableTypeGetRefType(ptr)), nil
 }
 
-func (self *MemoryType) Release() {
-	if self._own {
-		C.WasmEdge_MemoryTypeDelete(self._inner)
+// Limits returns the table size [Limits].
+func (tt *TableType) Limits() (Limits, error) {
+	ptr, err := tt.h.acquireRLock()
+	if err != nil {
+		return Limits{}, err
 	}
-	self._inner = nil
-	self._own = false
+	defer tt.h.releaseRLock()
+	return limitsFromC(C.WasmEdge_TableTypeGetLimit(ptr)), nil
 }
 
-func (self *TagType) GetFunctionType() *FunctionType {
-	ftype := C.WasmEdge_TagTypeGetFunctionType(self._inner)
-	if ftype == nil {
+// MemoryType wraps WasmEdge_MemoryTypeContext.
+type MemoryType struct {
+	h cHandle[*C.WasmEdge_MemoryTypeContext]
+}
+
+func deleteMemoryType(ptr *C.WasmEdge_MemoryTypeContext) {
+	C.WasmEdge_MemoryTypeDelete(ptr)
+}
+
+func newBorrowedMemoryType(ptr *C.WasmEdge_MemoryTypeContext, owner nativeViewOwner) *MemoryType {
+	if ptr == nil {
 		return nil
 	}
-	return &FunctionType{_inner: ftype, _own: false}
+	mt := &MemoryType{}
+	mt.h.initBorrowed(ptr, owner)
+	return mt
 }
 
-func NewGlobalType(vtype *ValType, vmut ValMut) *GlobalType {
-	cvmut := C.enum_WasmEdge_Mutability(vmut)
-	gtype := C.WasmEdge_GlobalTypeCreate(vtype._inner, cvmut)
-	if gtype == nil {
+// NewMemoryType creates an owned [*MemoryType] with the given page [Limits].
+func NewMemoryType(limits Limits) (*MemoryType, error) {
+	clim, err := limits.newCContext()
+	if err != nil {
+		return nil, err
+	}
+	defer C.WasmEdge_LimitDelete(clim)
+
+	ptr := C.WasmEdge_MemoryTypeCreate(clim)
+	if ptr == nil {
+		return nil, ErrAllocationFailed
+	}
+	mt := &MemoryType{}
+	mt.h.initOwned(mt, ptr, deleteMemoryType, nil)
+	return mt, nil
+}
+
+// Close releases the native WasmEdge_MemoryTypeContext if mt owns it.
+func (mt *MemoryType) Close() error {
+	if mt == nil {
 		return nil
 	}
-	return &GlobalType{_inner: gtype, _own: true}
+	return mt.h.closeWith(deleteMemoryType)
 }
 
-func (self *GlobalType) GetValType() *ValType {
-	return &ValType{_inner: C.WasmEdge_GlobalTypeGetValType(self._inner)}
-}
-
-func (self *GlobalType) GetMutability() ValMut {
-	return ValMut(C.WasmEdge_GlobalTypeGetMutability(self._inner))
-}
-
-func (self *GlobalType) Release() {
-	if self._own {
-		C.WasmEdge_GlobalTypeDelete(self._inner)
+// Limits returns the memory page [Limits].
+func (mt *MemoryType) Limits() (Limits, error) {
+	ptr, err := mt.h.acquireRLock()
+	if err != nil {
+		return Limits{}, err
 	}
-	self._inner = nil
-	self._own = false
+	defer mt.h.releaseRLock()
+	return limitsFromC(C.WasmEdge_MemoryTypeGetLimit(ptr)), nil
 }
 
-func (self *ImportType) GetExternalType() ExternType {
-	return ExternType(C.WasmEdge_ImportTypeGetExternalType(self._inner))
+// GlobalType wraps WasmEdge_GlobalTypeContext.
+type GlobalType struct {
+	h cHandle[*C.WasmEdge_GlobalTypeContext]
 }
 
-func (self *ImportType) GetModuleName() string {
-	return fromWasmEdgeString(C.WasmEdge_ImportTypeGetModuleName(self._inner))
+func deleteGlobalType(ptr *C.WasmEdge_GlobalTypeContext) {
+	C.WasmEdge_GlobalTypeDelete(ptr)
 }
 
-func (self *ImportType) GetExternalName() string {
-	return fromWasmEdgeString(C.WasmEdge_ImportTypeGetExternalName(self._inner))
-}
-
-func (self *ImportType) GetExternalValue() interface{} {
-	if self._inner == nil {
+func newBorrowedGlobalType(ptr *C.WasmEdge_GlobalTypeContext, owner nativeViewOwner) *GlobalType {
+	if ptr == nil {
 		return nil
 	}
-	switch self.GetExternalType() {
-	case ExternType_Function:
-		return &FunctionType{
-			_inner: C.WasmEdge_ImportTypeGetFunctionType(self._ast, self._inner),
-			_own:   false,
-		}
-	case ExternType_Table:
-		return &TableType{
-			_inner: C.WasmEdge_ImportTypeGetTableType(self._ast, self._inner),
-			_own:   false,
-		}
-	case ExternType_Memory:
-		return &MemoryType{
-			_inner: C.WasmEdge_ImportTypeGetMemoryType(self._ast, self._inner),
-			_own:   false,
-		}
-	case ExternType_Global:
-		return &GlobalType{
-			_inner: C.WasmEdge_ImportTypeGetGlobalType(self._ast, self._inner),
-			_own:   false,
-		}
-	case ExternType_Tag:
-		return &TagType{
-			_inner: C.WasmEdge_ImportTypeGetTagType(self._ast, self._inner),
-			_own:   false,
-		}
+	gt := &GlobalType{}
+	gt.h.initBorrowed(ptr, owner)
+	return gt
+}
+
+// NewGlobalType creates an owned [*GlobalType] with the given value type and
+// mutability.
+func NewGlobalType(valType ValType, mut Mutability) (*GlobalType, error) {
+	if !mut.known() {
+		return nil, unknownValue(mut)
 	}
-	panic("Unknown external type")
+	ptr := C.WasmEdge_GlobalTypeCreate(valType.toC(), C.enum_WasmEdge_Mutability(mut))
+	if ptr == nil {
+		return nil, ErrAllocationFailed
+	}
+	gt := &GlobalType{}
+	gt.h.initOwned(gt, ptr, deleteGlobalType, nil)
+	return gt, nil
 }
 
-func (self *ExportType) GetExternalType() ExternType {
-	return ExternType(C.WasmEdge_ExportTypeGetExternalType(self._inner))
-}
-
-func (self *ExportType) GetExternalName() string {
-	return fromWasmEdgeString(C.WasmEdge_ExportTypeGetExternalName(self._inner))
-}
-
-func (self *ExportType) GetExternalValue() interface{} {
-	if self._inner == nil {
+// Close releases the native WasmEdge_GlobalTypeContext if gt owns it.
+func (gt *GlobalType) Close() error {
+	if gt == nil {
 		return nil
 	}
-	switch self.GetExternalType() {
-	case ExternType_Function:
-		return &FunctionType{
-			_inner: C.WasmEdge_ExportTypeGetFunctionType(self._ast, self._inner),
-			_own:   false,
+	return gt.h.closeWith(deleteGlobalType)
+}
+
+// ValType returns the global's [ValType].
+func (gt *GlobalType) ValType() (ValType, error) {
+	ptr, err := gt.h.acquireRLock()
+	if err != nil {
+		return ValType{}, err
+	}
+	defer gt.h.releaseRLock()
+	return valTypeFromC(C.WasmEdge_GlobalTypeGetValType(ptr)), nil
+}
+
+// Mutability returns whether the global is immutable or mutable.
+func (gt *GlobalType) Mutability() (Mutability, error) {
+	ptr, err := gt.h.acquireRLock()
+	if err != nil {
+		return MutabilityConst, err
+	}
+	defer gt.h.releaseRLock()
+	return Mutability(C.WasmEdge_GlobalTypeGetMutability(ptr)), nil
+}
+
+// TagType wraps a borrowed WasmEdge_TagTypeContext (exception-handling
+// proposal).
+type TagType struct {
+	h cHandle[*C.WasmEdge_TagTypeContext]
+	// ast is the unresolved module of an import or export descriptor.
+	ast *ASTModule
+}
+
+func newBorrowedTagType(ptr *C.WasmEdge_TagTypeContext, owner nativeViewOwner) *TagType {
+	if ptr == nil {
+		return nil
+	}
+	tt := &TagType{}
+	tt.h.initBorrowed(ptr, owner)
+	return tt
+}
+
+// FunctionType returns the borrowed [*FunctionType] signature of the tag. For
+// a tag of an [*ASTModule] import or export, it returns [ErrNotValidated] until
+// [Validator.Validate] succeeds on that module. This is because native code
+// reads a type, and only validation makes sure that this type exists.
+func (tt *TagType) FunctionType() (*FunctionType, error) {
+	ptr, err := tt.h.acquireRLock()
+	if err != nil {
+		return nil, err
+	}
+	defer tt.h.releaseRLock()
+	if tt.ast != nil {
+		_, release, err := tt.ast.read()
+		if err != nil {
+			return nil, err
 		}
-	case ExternType_Table:
-		return &TableType{
-			_inner: C.WasmEdge_ExportTypeGetTableType(self._ast, self._inner),
-			_own:   false,
-		}
-	case ExternType_Memory:
-		return &MemoryType{
-			_inner: C.WasmEdge_ExportTypeGetMemoryType(self._ast, self._inner),
-			_own:   false,
-		}
-	case ExternType_Global:
-		return &GlobalType{
-			_inner: C.WasmEdge_ExportTypeGetGlobalType(self._ast, self._inner),
-			_own:   false,
-		}
-	case ExternType_Tag:
-		return &TagType{
-			_inner: C.WasmEdge_ExportTypeGetTagType(self._ast, self._inner),
-			_own:   false,
+		defer release()
+		if !tt.ast.validated.Load() {
+			return nil, fmt.Errorf("%w: validate the module before reading tag types", ErrNotValidated)
 		}
 	}
-	panic("Unknown external type")
+	ftPtr := C.WasmEdge_TagTypeGetFunctionType(ptr)
+	if ftPtr == nil {
+		return nil, ErrAllocationFailed
+	}
+	return newBorrowedFunctionType(ftPtr, tt.h.pinTarget(tt)), nil
+}
+
+// ImportType describes an import entry in an [*ASTModule].
+type ImportType struct {
+	ptr *C.WasmEdge_ImportTypeContext
+	ast *ASTModule
+}
+
+func (it *ImportType) ExternalType() (ExternalType, error) {
+	if it == nil || it.ast == nil {
+		return 0, ErrClosed
+	}
+	_, release, err := it.ast.read()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	return ExternalType(C.WasmEdge_ImportTypeGetExternalType(it.ptr)), nil
+}
+
+func (it *ImportType) ModuleName() (string, error) {
+	if it == nil || it.ast == nil {
+		return "", ErrClosed
+	}
+	_, release, err := it.ast.read()
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return fromWasmEdgeString(C.WasmEdge_ImportTypeGetModuleName(it.ptr)), nil
+}
+
+func (it *ImportType) ExternalName() (string, error) {
+	if it == nil || it.ast == nil {
+		return "", ErrClosed
+	}
+	_, release, err := it.ast.read()
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return fromWasmEdgeString(C.WasmEdge_ImportTypeGetExternalName(it.ptr)), nil
+}
+
+func (it *ImportType) FunctionType() (*FunctionType, error) {
+	if it == nil || it.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := it.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ImportTypeGetExternalType(it.ptr)) != ExternalFunction {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ImportTypeGetFunctionType(astPtr, it.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedFunctionType(p, it.ast.h.pinTarget(it.ast)), nil
+}
+
+func (it *ImportType) TableType() (*TableType, error) {
+	if it == nil || it.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := it.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ImportTypeGetExternalType(it.ptr)) != ExternalTable {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ImportTypeGetTableType(astPtr, it.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedTableType(p, it.ast.h.pinTarget(it.ast)), nil
+}
+
+func (it *ImportType) MemoryType() (*MemoryType, error) {
+	if it == nil || it.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := it.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ImportTypeGetExternalType(it.ptr)) != ExternalMemory {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ImportTypeGetMemoryType(astPtr, it.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedMemoryType(p, it.ast.h.pinTarget(it.ast)), nil
+}
+
+func (it *ImportType) GlobalType() (*GlobalType, error) {
+	if it == nil || it.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := it.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ImportTypeGetExternalType(it.ptr)) != ExternalGlobal {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ImportTypeGetGlobalType(astPtr, it.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedGlobalType(p, it.ast.h.pinTarget(it.ast)), nil
+}
+
+func (it *ImportType) TagType() (*TagType, error) {
+	if it == nil || it.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := it.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ImportTypeGetExternalType(it.ptr)) != ExternalTag {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ImportTypeGetTagType(astPtr, it.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	tt := newBorrowedTagType(p, it.ast.h.pinTarget(it.ast))
+	tt.ast = it.ast
+	return tt, nil
+}
+
+// ExportType describes an export entry in an [*ASTModule].
+type ExportType struct {
+	ptr *C.WasmEdge_ExportTypeContext
+	ast *ASTModule
+}
+
+func (et *ExportType) ExternalType() (ExternalType, error) {
+	if et == nil || et.ast == nil {
+		return 0, ErrClosed
+	}
+	_, release, err := et.ast.read()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	return ExternalType(C.WasmEdge_ExportTypeGetExternalType(et.ptr)), nil
+}
+
+func (et *ExportType) ExternalName() (string, error) {
+	if et == nil || et.ast == nil {
+		return "", ErrClosed
+	}
+	_, release, err := et.ast.read()
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return fromWasmEdgeString(C.WasmEdge_ExportTypeGetExternalName(et.ptr)), nil
+}
+
+func (et *ExportType) FunctionType() (*FunctionType, error) {
+	if et == nil || et.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := et.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ExportTypeGetExternalType(et.ptr)) != ExternalFunction {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ExportTypeGetFunctionType(astPtr, et.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedFunctionType(p, et.ast.h.pinTarget(et.ast)), nil
+}
+
+func (et *ExportType) TableType() (*TableType, error) {
+	if et == nil || et.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := et.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ExportTypeGetExternalType(et.ptr)) != ExternalTable {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ExportTypeGetTableType(astPtr, et.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedTableType(p, et.ast.h.pinTarget(et.ast)), nil
+}
+
+func (et *ExportType) MemoryType() (*MemoryType, error) {
+	if et == nil || et.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := et.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ExportTypeGetExternalType(et.ptr)) != ExternalMemory {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ExportTypeGetMemoryType(astPtr, et.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedMemoryType(p, et.ast.h.pinTarget(et.ast)), nil
+}
+
+func (et *ExportType) GlobalType() (*GlobalType, error) {
+	if et == nil || et.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := et.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ExportTypeGetExternalType(et.ptr)) != ExternalGlobal {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ExportTypeGetGlobalType(astPtr, et.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	return newBorrowedGlobalType(p, et.ast.h.pinTarget(et.ast)), nil
+}
+
+func (et *ExportType) TagType() (*TagType, error) {
+	if et == nil || et.ast == nil {
+		return nil, ErrClosed
+	}
+	astPtr, release, err := et.ast.read()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if ExternalType(C.WasmEdge_ExportTypeGetExternalType(et.ptr)) != ExternalTag {
+		return nil, ErrWrongExternalType
+	}
+	p := C.WasmEdge_ExportTypeGetTagType(astPtr, et.ptr)
+	if p == nil {
+		return nil, ErrWrongExternalType
+	}
+	tt := newBorrowedTagType(p, et.ast.h.pinTarget(et.ast))
+	tt.ast = et.ast
+	return tt, nil
 }

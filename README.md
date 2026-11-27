@@ -1,61 +1,140 @@
-# WasmEdge for Go Package
+# WasmEdge for Go
 
-The [WasmEdge](https://github.com/WasmEdge/WasmEdge) is a high performance WebAssembly runtime optimized for server side applications. This project provides a [golang](https://golang.org/) package for accessing to WasmEdge.
+[WasmEdge](https://github.com/WasmEdge/WasmEdge) is a lightweight, high-performance, and extensible WebAssembly runtime for cloud-native, edge, and decentralized applications. `WasmEdge-go` provides idiomatic **Go 1.27** bindings for the **WasmEdge 0.18.1** C API.
 
-* For a complete tutorial, please read the article [Extend Your Golang App with Embedded WebAssembly Functions in WasmEdge](https://www.secondstate.io/articles/extend-golang-app-with-webassembly-rust/), which demonstrates how to embed a Wasm function and how to embed a full Wasm program from the Golang app.
-* WasmEdge in real-time data strems: [AI Inference for Real-time Data Streams with WasmEdge and YoMo](https://www.secondstate.io/articles/yomo-wasmedge-real-time-data-streams/)
-* For more examples, please go to the [WasmEdge-go-examples repo](https://github.com/second-state/WasmEdge-go-examples). Contributing your own example is much appreciated.
+## Requirements
 
-## Getting Started
+- **Go**: `>= 1.27`. The binding uses the generic methods of Go 1.27, `runtime.AddCleanup`, `context.AfterFunc`, and `log/slog`.
+- **WasmEdge**: the `0.18.1` shared library (`libwasmedge`) and C headers (`wasmedge/wasmedge.h`)
+- **CGO**: `CGO_ENABLED=1`
 
-The `WasmEdge-go` requires `golang` version >= `1.22`. Please check your `golang` version before installation.
-Developers can [download golang here](https://golang.org/dl/).
-
-```bash
-$ go version
-go version go1.23.1 linux/amd64
-```
-
-Developers must [install the WasmEdge shared library](https://wasmedge.org/docs/start/install) with the same `WasmEdge-go` release version.
+### Install WasmEdge 0.18.1
 
 ```bash
-curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.14.0
+curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.18.1
+source $HOME/.wasmedge/env
 ```
 
-For the developers need the `WasmEdge-TensorFlow` or `WasmEdge-Image` plug-ins for `WasmEdge-go`, please install the `WasmEdge` with the corresponding plug-ins:
+### Add `WasmEdge-go` to Your Project
 
 ```bash
-curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- --plugins wasmedge_tensorflow wasmedge_tensorflowlite wasmedge_image -v 0.14.0
+go get github.com/second-state/WasmEdge-go@v0.18.1
 ```
 
-> Note: Please refer to the [install guide for plug-ins](https://wasmedge.org/docs/start/install/#install-wasmedge-plug-ins-and-dependencies) to check that you've installed the plug-ins with their dependencies.
+## Quick Start
 
-For examples, please refer to the [example repository](https://github.com/second-state/WasmEdge-go-examples/).
+### Execute a WebAssembly Function
 
-## WasmEdge-go Documentation
+```go
+package main
 
-Please refer to the [API Documentation](https://wasmedge.org/docs/embed/go/reference/latest) for details.
+import (
+	"fmt"
+	"log"
 
-## Bazel Support on Windows
-
-To use this library with Bazel on Windows, you can define the WasmEdge C library as a local dependency. Below is an example of how to configure this in your project.
-
-### Example Configuration
-
-```starlark
-load("@bazel_tools//tools/build_defs/cc:cc_import.bzl", "cc_import")
-
-cc_import(
-    name = "libwasmedge",
-    shared_library = "C:/wasmedge/bin/wasmedge.dll",
-    interface_library = "C:/wasmedge/lib/wasmedge.lib",
-    system_provided = False,
+	"github.com/second-state/WasmEdge-go/wasmedge"
 )
 
-cc_library(
-    name = "wasmedge_c",
-    hdrs = [":wasmedge_headers"],
-    deps = [":libwasmedge"],
-    includes = ["C:/wasmedge/include"],
-    visibility = ["//visibility:public"],
+func main() {
+	wasmedge.SetLogOff()
+
+	cfg, err := wasmedge.NewConfig(
+		wasmedge.WithStandard(wasmedge.StandardWasm3),
+		wasmedge.WithWASI(),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cfg.Close()
+
+	vm, err := wasmedge.NewVM(wasmedge.WithConfig(cfg))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer vm.Close()
+
+	rets, err := vm.RunFile("fibonacci.wasm", "fib", wasmedge.I32(10))
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Get the result as an int32 with a generic method of Value (Go 1.27).
+	fmt.Println("fib(10) =", rets[0].MustGet[int32]())
+}
+```
+
+### Register Go Host Functions & Access Linear Memory
+
+```go
+hostMod, err := wasmedge.NewModule("env")
+if err != nil {
+	log.Fatal(err)
+}
+defer hostMod.Close()
+
+sig, err := wasmedge.NewFunctionType(
+	[]wasmedge.ValType{wasmedge.ValTypeI32(), wasmedge.ValTypeI32()},
+	[]wasmedge.ValType{wasmedge.ValTypeI32()},
 )
+if err != nil {
+	log.Fatal(err)
+}
+defer sig.Close()
+
+fn, err := wasmedge.NewFunction(sig, func(cf *wasmedge.CallFrame, args []wasmedge.Value) ([]wasmedge.Value, error) {
+	offset := uint64(args[0].MustGet[uint32]())
+	val := args[1].MustGet[int32]()
+
+	mem, err := cf.Memory(0)
+	if err != nil {
+		return nil, err // Go errors unwrap cleanly via errors.Is / errors.As!
+	}
+	if err := mem.WriteVal[int32](offset, val); err != nil {
+		return nil, err
+	}
+	return []wasmedge.Value{wasmedge.I32(val * 2)}, nil
+}, 0)
+if err != nil {
+	log.Fatal(err)
+}
+if err := hostMod.AddFunction("write_and_double", fn); err != nil {
+	log.Fatal(err)
+}
+```
+
+### Cancel a Call with a Context
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+defer cancel()
+
+_, err := vm.ExecuteContext(ctx, "compute", wasmedge.I64(1_000_000))
+if errors.Is(err, context.DeadlineExceeded) {
+	log.Println("execution timed out cleanly")
+}
+```
+
+By default, the binding turns on `CompilerInterruptible`. Thus, the code that
+WasmEdge compiles for AOT or JIT can stop when the context is done. But the
+cancellation is cooperative. These items can delay a call with a context past
+its deadline:
+
+- a precompiled module without stop checks
+- a host callback that blocks
+- native setup
+
+Before the binding frees resources, it waits until the native code completes.
+
+## Key Design Highlights
+
+- **Deterministic `io.Closer` and a GC Safety Net**: Each owned resource has a `Close() error` method. You can call it more than one time, and from more than one goroutine. If the program does not close a resource, `runtime.AddCleanup` frees it. A borrowed handle keeps its Go owner alive. Examples are the results of `VM.ActiveModule`, `Module.FindMemory`, and `ASTModule.Imports`.
+- **Type-Safe `Value` and Go 1.27 Generic Methods**: The binding does not use untyped `interface{}` conversions or `reflect.SliceHeader`. Instead, it uses the immutable `Value` struct and these generic methods: `(Value).Get[T]()`, `(*Memory).ReadVal[T]()`, `(*Memory).WriteVal[T]()`, `(*Global).GetVal[T]()`, and `(*Global).SetVal[T]()`.
+- **Structured Errors**: Native WasmEdge errors map to `*wasmedge.Error`, which works with `errors.Is`, for example `errors.Is(err, wasmedge.ErrFuncNotFound)`. The binding catches a Go error or a panic in a `HostFunc` callback. Then it returns the error through the WebAssembly stack frames to the caller. In `RunModeJIT`, `RunModeLazyJIT`, and `RunModeAOT`, a nil dereference in Go code while compiled guest code runs still ends the process.
+- **Structured Logging (`log/slog`)**: To send the native WasmEdge logs to a standard Go `slog.Logger`, use `wasmedge.SetSlogLogger`.
+
+## Build and Test with Bazel
+
+The `MODULE.bazel` file has a hermetic Bzlmod configuration. Bazel itself downloads Go `1.27.4` and the WasmEdge `0.18.1` C SDK for your platform. To run all tests, use this command:
+
+```bash
+bazel test //...
+```

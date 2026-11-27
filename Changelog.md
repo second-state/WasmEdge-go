@@ -1,3 +1,297 @@
+### v0.18.1 (2026-11-28)
+
+Breaking Changes:
+
+* Upgraded the minimum version of the Go toolchain to **Go 1.27**.
+* Upgraded the native C API to **[WasmEdge 0.18.1](https://github.com/WasmEdge/WasmEdge/releases/tag/0.18.1)**.
+* Redesigned the `wasmedge` package with Go 1.27 idioms and memory-safety best practices:
+  * Replaced all `Release()` methods with `Close() error` (`io.Closer`). You can call `Close` more than one time, and from more than one goroutine. If the program does not close a resource, `runtime.AddCleanup` frees it. A borrowed view keeps its owner alive.
+  * Replaced the untyped `interface{}` parameters and results with the typed `Value` struct. These functions make a `Value`: `I32`, `U32`, `I64`, `U64`, `F32`, `F64`, `V128Val`, `FuncRefVal`, `ExternRefVal`, `NullFuncRef`, and `NullExternRef`. These generic methods of Go 1.27 read and write typed values: `(Value).Get[T]()`, `(Value).MustGet[T]()`, `(*Memory).ReadVal[T]()`, `(*Memory).WriteVal[T]()`, `(*Global).GetVal[T]()`, and `(*Global).SetVal[T]()`.
+  * Removed the deprecated `ExecuteBindgen` and `ExecuteBindgenRegistered`, and all uses of `reflect.SliceHeader` and `_GoStringPtr`.
+  * Replaced the `Result` error values with `*Error`, `ErrCategory`, and `ErrCode`, which work with `errors.Is` and `errors.As`. A Go `error` from a `HostFunc` goes through the guest code to the caller. The binding recovers a panic in a `HostFunc`, and the caller gets an error that wraps a `*HostPanicError`. In `RunModeJIT`, `RunModeLazyJIT`, and `RunModeAOT`, a nil dereference in Go code while compiled guest code runs still ends the process.
+  * Replaced the many constructor variants, such as `NewVMWithConfigAndStore` and `NewExecutorWithConfigAndStatistics`, with functional options of `NewConfig`, `NewVM`, and `NewExecutor`, and with `WASIConfig`.
+  * `Module.AddFunction`, `Module.AddTable`, `Module.AddMemory`, and `Module.AddGlobal` now return an `error`. If they fail, the caller keeps ownership of the argument. This matches how WasmEdge 0.18.x finalizes modules.
+  * The `Limits`, `Memory`, and `Table` APIs use `uint64` sizes and offsets, and support `Memory64`. `*Memory` implements `io.ReaderAt` and `io.WriterAt`.
+    * For a 64-bit memory, `NewMemory` requires a maximum of 131072 pages (8 GiB) or fewer. `Config.SetMaxMemoryPages` accepts 131072 pages or fewer. WasmEdge 0.18.1 cannot grow a memory beyond 8 GiB safely. It maps the pages above 8 GiB over the data that follows its 8 GiB reservation.
+    * `NewTable`, `NewTableWithInit`, and `Table.Grow` give a table 10,000,000 elements or fewer. `NewTableType` rejects 32-bit limits above 2^32-1. WasmEdge 0.18.1 ends the process when it cannot allocate the elements of a table.
+  * Replaced `Memory.GetData` and `Memory.SetData` with `Memory.Get` and `Memory.Set`. `Memory.Get` returns a copy, and a write to this copy does not change guest memory. To change guest memory, use `Memory.Set` or `Memory.WriteAt`. For a view of guest memory, use `Memory.UnsafeSlice`. The view stays valid only while the `Memory` stays reachable.
+  * `ValType.IsFuncRef` returns false for a reference to a concrete type index, such as `(ref null $t)`. The C API cannot tell a function type from a struct or array type. `Value.FuncRef` rejects such values with `ErrTypeMismatch`.
+  * These rules apply to reference arguments. The package documentation gives the details.
+    * A guest function accepts these arguments only if they came from the module of the function:
+      * a non-null funcref
+      * a reference to another guest object, such as a GC struct or array
+      * an externref that guest code made from one of these references with `extern.convert_any`
+    * A standalone Go host function accepts a reference to a guest object only while the module of the object is open.
+    * A function from a reference value, such as a result, a table element, or a callback argument, accepts none of these arguments. The binding cannot tell the module of such a function.
+    * Externrefs from `NewExternRef` work with every function.
+  * `Table.Set` and `Global.Set` return `ErrWrongVMWorkflow` for a non-null funcref in the table or global of a module. A table or global from `NewTable`, `NewTableWithInit`, or `NewGlobal` stores only the funcrefs of standalone Go host functions. No table or global stores a reference to another guest object. For these values, `Table.Set` and `Global.Set` also return `ErrWrongVMWorkflow`. See the package documentation.
+  * A `HostFunc` must return one value for each result of its function type. If not, the call fails with `ErrFuncSigMismatch`. A non-null funcref result, or a reference to another guest object, must be a reference that the call received as an argument. If not, the call fails with `ErrInvalidArgument`. This rule also applies to the funcref of a function from `CallFrame.Module`.
+  * A call ends cleanly when a `HostFunc` returns `ErrTerminate`, or when guest code calls WASI `proc_exit`. Such a call returns no values and a nil error. If the start function terminates, `Executor.Instantiate`, `Executor.Register`, `VM.Instantiate`, and the `VM.Register*` methods return `ErrTerminate` and no new module.
+  * Asynchronous calls, and the methods that take a `context.Context`, use the executor exclusively until they finish. The other calls of the VM or `Executor` wait for them.
+    * `Executor.AsyncInvoke` and `Executor.InvokeContext` run a function of a VM module only through the executor of that VM. Through another executor, they return `ErrWrongVMWorkflow`. `Executor.Invoke` accepts another executor.
+    * In a host callback, these operations return `ErrWrongVMWorkflow`:
+      * the start of an asynchronous call, or of a call with a `context.Context`
+      * `Async.Close`, `Async.Wait`, and `Async.Result` of the call that runs the callback
+      * an operation on another VM or `Executor` while one of these holds its gate, because a callback does not wait for that gate:
+        * an asynchronous call, or a call with a context
+        * a call in `RunModeLazyJIT`
+        * an operation that needs exclusive use
+  * The `VM.Register*` methods need exclusive use of the VM, because native code registers a module under the exclusive lock of the VM. They wait for the calls of the VM. In a host callback, they return `ErrWrongVMWorkflow` while a call runs.
+  * In a host callback of a call that the VM runs, `VM.FunctionType`, `VM.ExportedFunctions`, `VM.ActiveModule`, `VM.ImportModule`, and `VM.WASIModule` return `ErrWrongVMWorkflow`. The other operations of the VM that need its executor do the same. Use the `CallFrame` of the callback instead.
+  * In every run mode, `VM.AsyncRunFile`, `VM.AsyncRunBytes`, and `VM.AsyncRunAST` prepare the module and run its start function before they return. The `Async` can cancel only the call. The `Run...Context` methods can stop the start function through their context.
+  * The binding instantiates the modules of a store one at a time. This is also true for VMs that share the store. WasmEdge 0.18.1 corrupts its memory when instantiations in a store fail at the same time.
+  * In `RunModeLazyJIT`, the calls of the functions of a VM run one at a time. This is also true for calls through an `Executor`. A host callback of such a call cannot run guest code through `CallFrame.Executor`.
+  * A VM can compile code to count instructions or to measure cost. Through an executor without `Statistics`, `Executor.Invoke` of a function of such a VM returns `ErrWrongVMWorkflow`.
+  * Such a VM, and a VM in `RunModeLazyJIT`, keeps its modules to itself (see `RunMode`). Thus, no other executor can reach them through the modules that share functions, tables, globals, or tags with them. These operations return `ErrWrongVMWorkflow`:
+    * `WithStore`
+    * use of the store of the VM elsewhere
+    * registration of the modules of the VM in other stores or VMs
+    * registration of modules of other VMs or executors in the VM
+    * registration of host modules with tables or reference globals in the VM
+  * A call with a null reference argument for a parameter of a non-nullable reference type returns `ErrNonNullRequired`.
+  * For a module from `Executor.Instantiate` or `Executor.Register`, `Module.Close` can delay the native deletion. The module can put references into the modules that it imports from. While an open module can reach such references, the deletion waits. If a scan of the code shows that the module cannot do this, the deletion does not wait. See the package documentation.
+  * `VM.LoadAST`, `VM.RunAST`, `VM.AsyncRunAST`, and `VM.RunASTContext` keep the `ASTModule` until the VM loads another module, cleans up, or closes. The module that the VM loads refers to the `ASTModule`. Until then, `ASTModule.Close` returns `ErrResourceInUse`.
+  * `NewExecutor` with `WithStatistics` waits until no call that can run guest code with those statistics is in progress. Such calls also wait for `NewExecutor`. WasmEdge 0.18.1 resets the cost limit of statistics that it attaches to an executor, and compiled code reads the limit when a call starts. In a host callback, `NewExecutor` returns `ErrWrongVMWorkflow` while such a call runs.
+  * If a `HostFunc` or an executor hook calls `runtime.Goexit`, for example through `t.Fatal`, the process ends.
+  * `Module.AddFunction` accepts a Go host function only for a module from `NewModule` or `NewModuleWithData`.
+  * `Module.AddFunction`, `Module.AddTable`, `Module.AddMemory`, and `Module.AddGlobal` add only to a host module from `NewModule`, `NewModuleWithData`, or `NewWASIModule`. For another module, they return `ErrWrongVMWorkflow`. An example is a guest module from `CallFrame.Module` while its start function runs.
+  * `Module.InitWASI` returns `ErrWrongVMWorkflow` for `Preopens` on a module that already has preopened directories.
+  * `NewWASIModule` and `Module.InitWASI` return `ErrInvalidArgument` for a preopened directory that WasmEdge cannot open. Without this check, WasmEdge skips such a directory and writes only a log message.
+  * `Config.RemoveProposal` returns `ErrInvalidArgument` for a proposal that another enabled proposal depends on. WasmEdge keeps such a proposal enabled.
+  * `VM.RegisterModule`, `Executor.RegisterImport`, and their `WithAlias` forms return `ErrWrongVMWorkflow` for a module that can disappear while it is registered. Examples are a view of the active module of a VM, which a run replaces, and a module from `CallFrame.Module`.
+  * `VM.Close` returns `ErrResourceInUse` while one of these uses the VM:
+    * an `Executor` that uses the statistics of the VM, through `WithStatistics` and `VM.Statistics`
+    * another VM that uses the store of the VM, through `WithStore` and `VM.Store`
+  * `Close` of the views from `VM.Statistics` and `VM.Store` does nothing.
+  * Removed `Module.InitWasmEdgeProcess`. WasmEdge 0.18.1 removed the `wasmedge_process` plug-in, and without it the call has no effect.
+  * With `ProposalComponent`, `VM.LoadFile`, `VM.LoadBytes`, and the `Run`, `AsyncRun`, and `Run...Context` methods of a VM load only core modules. For a component, they return `ErrMalformedVersion`. Without this check, WasmEdge 0.18.1 keeps the core module that it loaded before, and validates and instantiates that module instead.
+  * `RunToolCLI` and `RunUnifiedCLI` load the plugins of the default paths before they start. While a CLI driver runs, `LoadPluginFromPath`, `LoadPluginsDefaultPaths`, and `InitWASINN` wait for it.
+* Replaced `Configure.SetForceInterpreter` with `RunMode`. A universal WASM file runs its AOT code only in `RunModeAOT`. The default `RunModeInterpreter` ignores the AOT section and interprets the module. AOT code that counts instructions or measures cost needs an executor with the same setting in its configuration. On another executor, WasmEdge 0.18.1 fails every call of this code.
+* A native AOT library loads only in `RunModeAOT`, but v0.14.0 loaded it in any mode. `CompilerOutputNative` and `wasmedge compile x.wasm x.so` make such a library as a .so, .dylib, or .dll file. In the other modes, `VM.LoadFile`, `VM.RunFile`, `VM.RegisterFile`, and `Loader.ParseFile` fail with `ErrMalformedMagic`. The error message says that the file is a native AOT library, which loads only in `RunModeAOT`.
+* In `RunModeAOT`, `Loader.ParseFile` reads a WebAssembly file into memory and parses that copy. If the size of the file changes during the read, it returns `ErrReadError`.
+* For an `ASTModule` parsed in `RunModeAOT`, `Loader.Serialize` returns a copy of the original Wasm. If a native library does not expose the original Wasm, it returns an error that matches `errors.ErrUnsupported`. WasmEdge 0.18.1 serializes such a module without its function bodies.
+* `NewConfig` turns on `CompilerInterruptible`, which WasmEdge leaves off. With this setting, the code that WasmEdge compiles can stop when a context is done or when the program cancels an `Async`. This applies to the code from a `Compiler`, and to the code that a JIT run mode compiles. It costs some speed. For the previous default, pass `WithCompilerInterruptible(false)`.
+* Renamed or removed these exported identifiers of v0.14.0. An arrow points to the replacement.
+  * `Close` replaces `Release` on these types: `AST`, `Async`, `Compiler`, `Configure`, `Executor`, `ExternRef`, `Function`, `FunctionType`, `Global`, `GlobalType`, `Loader`, `Memory`, `MemoryType`, `Module`, `Statistics`, `Store`, `Table`, `TableType`, `VM`, and `Validator`.
+  * Types:
+    * `AST` → `ASTModule`
+    * `CallingFrame` → `CallFrame`
+    * `CompilerOptimizationLevel` → `CompilerOptLevel`
+    * `Configure` → `Config`
+    * `ExternType` → `ExternalType`
+    * `FuncRef` → a `Value` from `FuncRefVal`
+    * `Limit` → `Limits`, a struct with the fields `Min`, `Max`, `HasMax`, `Shared`, and `Memory64`
+    * `Result` → `*Error` and `ErrCode`
+    * `ValMut` → `Mutability`
+  * Functions:
+    * `GetVersion` → `Version`
+    * `GetVersionMajor` → `VersionMajor`
+    * `GetVersionMinor` → `VersionMinor`
+    * `GetVersionPatch` → `VersionPatch`
+    * `ListPlugins` → `PluginNames`
+    * `LoadPluginDefaultPaths` → `LoadPluginsDefaultPaths`
+    * `NewCompilerWithConfig` → `NewCompiler`
+    * `NewConfigure` → `NewConfig`
+    * `NewExecutorWithConfig` → `NewExecutor` with `WithExecutorConfig`
+    * `NewExecutorWithConfigAndStatistics` → `NewExecutor` with `WithExecutorConfig` and `WithStatistics`
+    * `NewExecutorWithStatistics` → `NewExecutor` with `WithStatistics`
+    * `NewFuncRef` → `FuncRefVal`
+    * `NewLimit` → `NewLimits`
+    * `NewLimitShared` → `NewSharedLimits`, which needs a maximum
+    * `NewLimitSharedWithMax` → `NewSharedLimits`
+    * `NewLimitWithMax` → `NewLimitsWithMax`
+    * `NewLoaderWithConfig` → `NewLoader`
+    * `NewResult` → `NewUserError` or an `ErrCode`
+    * `NewVMWithConfig` → `NewVM` with `WithConfig`
+    * `NewVMWithConfigAndStore` → `NewVM` with `WithConfig` and `WithStore`
+    * `NewVMWithStore` → `NewVM` with `WithStore`
+    * `NewValTypeExternRef` → `ValTypeExternRef`
+    * `NewValTypeF32` → `ValTypeF32`
+    * `NewValTypeF64` → `ValTypeF64`
+    * `NewValTypeFuncRef` → `ValTypeFuncRef`
+    * `NewValTypeI32` → `ValTypeI32`
+    * `NewValTypeI64` → `ValTypeI64`
+    * `NewValTypeV128` → `ValTypeV128`
+    * `NewValidatorWithConfig` → `NewValidator`
+    * `NewWasiModule` → `NewWASIModule` with a `WASIConfig`
+    * `RunWasmEdgeAOTCompilerCLI` → `RunCompilerCLI`
+    * `RunWasmEdgeCLI` → `RunToolCLI`
+    * `RunWasmEdgeUnifiedCLI` → `RunUnifiedCLI`
+  * Constants:
+    * `ANNOTATIONS` → `ProposalAnnotations`
+    * `BULK_MEMORY_OPERATIONS` → `ProposalBulkMemoryOperations`
+    * `COMPONENT_MODEL` → `ProposalComponent`
+    * `CompilerOptLevel_O0` → `CompilerOptO0`
+    * `CompilerOptLevel_O1` → `CompilerOptO1`
+    * `CompilerOptLevel_O2` → `CompilerOptO2`
+    * `CompilerOptLevel_O3` → `CompilerOptO3`
+    * `CompilerOptLevel_Os` → `CompilerOptOs`
+    * `CompilerOptLevel_Oz` → `CompilerOptOz`
+    * `CompilerOutputFormat_Native` → `CompilerOutputNative`
+    * `CompilerOutputFormat_Wasm` → `CompilerOutputWasm`
+    * `EXCEPTION_HANDLING` → `ProposalExceptionHandling`
+    * `EXTENDED_CONST` → `ProposalExtendedConst`
+    * `ErrCategory_UserLevel` → `ErrCategoryUserLevel`
+    * `ErrCategory_WASM` → `ErrCategoryWASM`
+    * `ExternType_Function` → `ExternalFunction`
+    * `ExternType_Global` → `ExternalGlobal`
+    * `ExternType_Memory` → `ExternalMemory`
+    * `ExternType_Table` → `ExternalTable`
+    * `ExternType_Tag` → `ExternalTag`
+    * `FUNCTION_REFERENCES` → `ProposalFunctionReferences`
+    * `GC` → `ProposalGC`
+    * `IMPORT_EXPORT_MUT_GLOBALS` → `ProposalImportExportMutGlobals`
+    * `MEMORY64` → `ProposalMemory64`
+    * `MULTI_MEMORIES` → `ProposalMultiMemories`
+    * `MULTI_VALUE` → `ProposalMultiValue`
+    * `NON_TRAP_FLOAT_TO_INT_CONVERSIONS` → `ProposalNonTrapFloatToIntConversions`
+    * `REFERENCE_TYPES` → `ProposalReferenceTypes`
+    * `RELAXED_SIMD` → `ProposalRelaxSIMD`
+    * `SIGN_EXTENSION_OPERATORS` → `ProposalSignExtensionOperators`
+    * `SIMD` → `ProposalSIMD`
+    * `TAIL_CALL` → `ProposalTailCall`
+    * `THREADS` → `ProposalThreads`
+    * `ValMut_Const` → `MutabilityConst`
+    * `ValMut_Var` → `MutabilityVar`
+    * `WASI` → `HostRegistrationWASI`
+    * `Bindgen_return_array`, `Bindgen_return_i32`, `Bindgen_return_i64`, and `Bindgen_return_void` → removed with `VM.ExecuteBindgen`
+  * Variables:
+    * `Result_Fail` → any other error from a `HostFunc`
+    * `Result_Success` → a nil error
+    * `Result_Terminate` → `ErrTerminate`
+  * Methods:
+    * `AST.ListExports` → `ASTModule.Exports`
+    * `AST.ListImports` → `ASTModule.Imports`
+    * `Async.GetResult` → `Async.Result`
+    * `Async.WaitFor` → `Async.WaitTimeout`, which takes a `time.Duration`
+    * `CallingFrame.GetExecutor` → `CallFrame.Executor`
+    * `CallingFrame.GetMemoryByIndex` → `CallFrame.Memory`
+    * `CallingFrame.GetModule` → `CallFrame.Module`
+    * `Compiler.Compile` → `Compiler.CompileFile`
+    * `Compiler.CompileBuffer` → `Compiler.CompileBytes`
+    * `Configure.AddConfig` → `Config.AddProposal` or `Config.AddHostRegistration`
+    * `Configure.GetCompilerOptimizationLevel` → `Config.CompilerOptLevel`
+    * `Configure.GetCompilerOutputFormat` → `Config.CompilerOutputFormat`
+    * `Configure.GetMaxMemoryPage` → `Config.MaxMemoryPages`
+    * `Configure.HasConfig` → `Config.HasProposal` or `Config.HasHostRegistration`
+    * `Configure.IsCompilerDumpIR` → `Config.IsCompilerDumpIR`
+    * `Configure.IsCompilerGenericBinary` → `Config.IsCompilerGenericBinary`
+    * `Configure.IsForceInterpreter` → `Config.RunMode`
+    * `Configure.IsStatisticsCostMeasuring` → `Config.IsCostMeasuring`
+    * `Configure.IsStatisticsInstructionCounting` → `Config.IsInstructionCounting`
+    * `Configure.IsStatisticsTimeMeasuring` → `Config.IsTimeMeasuring`
+    * `Configure.RemoveConfig` → `Config.RemoveProposal` or `Config.RemoveHostRegistration`
+    * `Configure.SetCompilerDumpIR` → `Config.SetCompilerDumpIR`
+    * `Configure.SetCompilerGenericBinary` → `Config.SetCompilerGenericBinary`
+    * `Configure.SetCompilerOptimizationLevel` → `Config.SetCompilerOptLevel`
+    * `Configure.SetCompilerOutputFormat` → `Config.SetCompilerOutputFormat`
+    * `Configure.SetForceInterpreter` → `Config.SetRunMode`
+    * `Configure.SetMaxMemoryPage` → `Config.SetMaxMemoryPages`
+    * `Configure.SetStatisticsCostMeasuring` → `Config.SetCostMeasuring`
+    * `Configure.SetStatisticsInstructionCounting` → `Config.SetInstructionCounting`
+    * `Configure.SetStatisticsTimeMeasuring` → `Config.SetTimeMeasuring`
+    * `ExportType.GetExternalName` → `ExportType.ExternalName`
+    * `ExportType.GetExternalType` → `ExportType.ExternalType`
+    * `ExportType.GetExternalValue` → `ExportType.FunctionType`, `ExportType.TableType`, `ExportType.MemoryType`, `ExportType.GlobalType`, or `ExportType.TagType`
+    * `ExternRef.GetRef` → `ExternRef.Get`, or `Value.ExternRef` for an externref that a call returns or a callback gets, which is a `Value`
+    * `FuncRef.GetRef` → `Value.FuncRef`
+    * `Function.GetFunctionType` → `Function.Type`
+    * `FunctionType.GetParameters` → `FunctionType.Params`
+    * `FunctionType.GetParametersLength` → `FunctionType.ParamCount`
+    * `FunctionType.GetReturns` → `FunctionType.Results`
+    * `FunctionType.GetReturnsLength` → `FunctionType.ResultCount`
+    * `Global.GetGlobalType` → `Global.Type`
+    * `Global.GetValue` → `Global.Get` or `Global.GetVal`
+    * `Global.SetValue` → `Global.Set` or `Global.SetVal`
+    * `GlobalType.GetMutability` → `GlobalType.Mutability`
+    * `GlobalType.GetValType` → `GlobalType.ValType`
+    * `ImportType.GetExternalName` → `ImportType.ExternalName`
+    * `ImportType.GetExternalType` → `ImportType.ExternalType`
+    * `ImportType.GetExternalValue` → `ImportType.FunctionType`, `ImportType.TableType`, `ImportType.MemoryType`, `ImportType.GlobalType`, or `ImportType.TagType`
+    * `ImportType.GetModuleName` → `ImportType.ModuleName`
+    * `Limit.GetMax` → the field `Limits.Max`
+    * `Limit.GetMin` → the field `Limits.Min`
+    * `Limit.HasMax` → the field `Limits.HasMax`
+    * `Limit.IsShared` → the field `Limits.Shared`
+    * `Loader.LoadBuffer` → `Loader.ParseBytes`
+    * `Loader.LoadFile` → `Loader.ParseFile`
+    * `Memory.GetData` → `Memory.Get`
+    * `Memory.GetMemoryType` → `Memory.Type`
+    * `Memory.GetPageSize` → `Memory.Pages`
+    * `Memory.GrowPage` → `Memory.Grow`
+    * `Memory.SetData` → `Memory.Set`
+    * `MemoryType.GetLimit` → `MemoryType.Limits`
+    * `Module.GetName` → `Module.Name`
+    * `Module.InitWasi` → `Module.InitWASI` with a `WASIConfig`
+    * `Module.InitWasmEdgeProcess` → removed, because WasmEdge 0.18.1 removed the `wasmedge_process` plug-in
+    * `Module.ListFunction` → `Module.FunctionNames`
+    * `Module.ListGlobal` → `Module.GlobalNames`
+    * `Module.ListMemory` → `Module.MemoryNames`
+    * `Module.ListTable` → `Module.TableNames`
+    * `Module.ListTag` → `Module.TagNames`
+    * `Module.WasiGetExitCode` → `Module.WASIExitCode`
+    * `Plugin.ListModule` → `Plugin.ModuleNames`
+    * `Result.Error` → `Error.Error`
+    * `Result.GetCode` → `Error.Code`
+    * `Result.GetErrorCategory` → `Error.Category`
+    * `Statistics.GetInstrCount` → `Statistics.InstrCount`
+    * `Statistics.GetInstrPerSecond` → `Statistics.InstrPerSecond`
+    * `Statistics.GetTotalCost` → `Statistics.TotalCost`
+    * `Store.ListModule` → `Store.ModuleNames`
+    * `Table.GetData` → `Table.Get`
+    * `Table.GetSize` → `Table.Size`
+    * `Table.GetTableType` → `Table.Type`
+    * `Table.SetData` → `Table.Set`
+    * `TableType.GetLimit` → `TableType.Limits`
+    * `TableType.GetRefType` → `TableType.RefType`
+    * `Tag.GetTagType` → `Tag.Type`
+    * `TagType.GetFunctionType` → `TagType.FunctionType`
+    * `V128.GetVal` → `V128.Uint64Parts`
+    * `VM.AsyncRunWasmAST` → `VM.AsyncRunAST`
+    * `VM.AsyncRunWasmBuffer` → `VM.AsyncRunBytes`
+    * `VM.AsyncRunWasmFile` → `VM.AsyncRunFile`
+    * `VM.ExecuteBindgen` → removed
+    * `VM.ExecuteBindgenRegistered` → removed
+    * `VM.GetActiveModule` → `VM.ActiveModule`
+    * `VM.GetExecutor` → `VM.Executor`
+    * `VM.GetFunctionList` → `VM.ExportedFunctions`
+    * `VM.GetFunctionType` → `VM.FunctionType`
+    * `VM.GetFunctionTypeRegistered` → `VM.RegisteredFunctionType`
+    * `VM.GetImportModule` → `VM.ImportModule` or `VM.WASIModule`
+    * `VM.GetLoader` → `VM.Loader`
+    * `VM.GetRegisteredModule` → `VM.RegisteredModule`
+    * `VM.GetStatistics` → `VM.Statistics`
+    * `VM.GetStore` → `VM.Store`
+    * `VM.GetValidator` → `VM.Validator`
+    * `VM.ListRegisteredModule` → `VM.RegisteredModuleNames`
+    * `VM.LoadWasmAST` → `VM.LoadAST`
+    * `VM.LoadWasmBuffer` → `VM.LoadBytes`
+    * `VM.LoadWasmFile` → `VM.LoadFile`
+    * `VM.RegisterWasmBuffer` → `VM.RegisterBytes`
+    * `VM.RegisterWasmFile` → `VM.RegisterFile`
+    * `VM.RunWasmAST` → `VM.RunAST`
+    * `VM.RunWasmBuffer` → `VM.RunBytes`
+    * `VM.RunWasmFile` → `VM.RunFile`
+    * `ValMut.String` → `Mutability.String`
+    * `ValType.IsEqual` → `ValType.Equal`
+
+Features:
+
+* Added cancellation and timeouts through a `context.Context`: `VM.ExecuteContext`, `VM.ExecuteRegisteredContext`, `VM.RunFileContext`, `VM.RunBytesContext`, `VM.RunASTContext`, `Executor.InvokeContext`, and `Async.WaitContext`.
+* Added configuration APIs of WasmEdge 0.18.1: `Standard` (`StandardWasm1`, `StandardWasm2`, `StandardWasm3`), `RunMode` (`RunModeInterpreter`, `RunModeJIT`, `RunModeAOT`, `RunModeLazyJIT`), `MaxStackSize`, `AllowAFUNIX`, and `CompilerInterruptible`.
+* Added structured logging: `SetLogLevel`, `SetLogCallback`, and `SetSlogLogger` for `log/slog`.
+* Added these APIs:
+  * `Loader.Serialize`
+  * `NewModuleWithData` and `Module.HostData`
+  * `NewTableWithInit`
+  * custom stdio file descriptors in `WASIConfig`
+  * `VM.RegisterModuleWithAlias` and `Executor.RegisterImportWithAlias`
+  * `VM.DeleteRegisteredModule`
+  * `Plugin.Name`
+  * `InitWASINN`
+  * experimental `Executor` hooks that run before and after host functions
+* Updated Bazel (`MODULE.bazel`) and the GitHub Actions CI to Go 1.27 and WasmEdge 0.18.1. Bazel checks the SHA256 of the C SDK archive for each platform.
+
 ### v0.14.0 (2025-02-14)
 
 Breaking Changes:
@@ -46,7 +340,6 @@ Features:
   * Added the `(*wasmedge.Tag).GetTagType()` API.
   * Added the `(*wasmedge.Module).FindTag()` API to retrieve exported tag instances from a module instance.
   * Added the `(*wasmedge.Module).ListTag()` API to list all exported tag instance names from a module instance.
-
 ### v0.13.5 (2025-02-04)
 
 This is the internal fix for WasmEdge.

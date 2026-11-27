@@ -1,47 +1,111 @@
 module(
     name = "wasmedge_go",
-    version = "0.14.0",
+    version = "0.18.1",
 )
 
-bazel_dep(name = "platforms", version = "0.0.11")
-bazel_dep(name = "rules_go", version = "0.50.1", repo_name = "io_bazel_rules_go")
-bazel_dep(name = "gazelle", version = "0.38.0")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.28")
+bazel_dep(name = "rules_go", version = "0.65.0")
+bazel_dep(name = "gazelle", version = "0.54.0")
 
-go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
-go_sdk.download(version = "1.23.0")
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(version = "1.27.4")
 use_repo(go_sdk, "go_toolchains")
 
 register_toolchains("@go_toolchains//:all")
 
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//:go.mod")
+
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-http_archive(
-    name = "wasmedge_c",
-    build_file_content = """
+_WASMEDGE_UNIX_BUILD = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
 cc_library(
     name = "wasmedge_c",
-    srcs = select({
-        "@platforms//os:linux": glob(["**/libwasmedge.so*"], allow_empty = True),
-        "@platforms//os:macos": glob(["**/libwasmedge.dylib*"], allow_empty = True),
-        "@platforms//os:windows": glob(["**/wasmedge.lib"], allow_empty = True),
-        "//conditions:default": glob(["**/libwasmedge.so*"], allow_empty = True),
-    }),
-    hdrs = glob(["**/include/**/*"], allow_empty = True),
+    srcs = glob([
+        "lib/libwasmedge.so*",
+        "lib64/libwasmedge.so*",
+        "lib/libwasmedge*.dylib",
+        "WasmEdge-0.18.1-Linux/lib/libwasmedge.so*",
+        "WasmEdge-0.18.1-Linux/lib64/libwasmedge.so*",
+        "WasmEdge-0.18.1-Darwin/lib/libwasmedge*.dylib",
+    ], allow_empty = True),
+    hdrs = glob([
+        "include/**/*.h",
+        "include/**/*.inc",
+        "WasmEdge-0.18.1-Linux/include/**/*.h",
+        "WasmEdge-0.18.1-Linux/include/**/*.inc",
+        "WasmEdge-0.18.1-Darwin/include/**/*.h",
+        "WasmEdge-0.18.1-Darwin/include/**/*.inc",
+    ], allow_empty = True),
     includes = [
-        "WasmEdge-0.14.0-Linux/include",
-        "WasmEdge-0.14.0-Darwin/include",
-        "WasmEdge-0.14.0-Windows/include",
         "include",
-        ".",
+        "WasmEdge-0.18.1-Linux/include",
+        "WasmEdge-0.18.1-Darwin/include",
     ],
     visibility = ["//visibility:public"],
 )
-""",
-    urls = [
-        "https://github.com/WasmEdge/WasmEdge/releases/download/0.14.0/WasmEdge-0.14.0-ubuntu20.04_x86_64.tar.gz",
-        "https://github.com/WasmEdge/WasmEdge/releases/download/0.14.0/WasmEdge-0.14.0-darwin_aarch64.tar.gz",
-        "https://github.com/WasmEdge/WasmEdge/releases/download/0.14.0/WasmEdge-0.14.0-windows_x86_64.zip",
+"""
+
+_WASMEDGE_WINDOWS_BUILD = """
+load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")
+
+cc_import(
+    name = "wasmedge_import",
+    interface_library = glob(["**/lib/wasmedge.lib", "lib/wasmedge.lib"])[0],
+    shared_library = glob(["**/bin/wasmedge.dll", "bin/wasmedge.dll"])[0],
+)
+
+cc_library(
+    name = "wasmedge_c",
+    hdrs = glob([
+        "include/**/*.h",
+        "include/**/*.inc",
+        "WasmEdge-0.18.1-Windows/include/**/*.h",
+        "WasmEdge-0.18.1-Windows/include/**/*.inc",
+    ], allow_empty = True),
+    includes = [
+        "include",
+        "WasmEdge-0.18.1-Windows/include",
     ],
+    deps = [":wasmedge_import"],
+    visibility = ["//visibility:public"],
+)
+"""
+
+http_archive(
+    name = "wasmedge_linux_x86_64",
+    build_file_content = _WASMEDGE_UNIX_BUILD,
+    sha256 = "ec97ccfc172a1fbb2116e9dd00ca12d41f9f9ad3d7b1c89a63b8477703fa67c9",
+    urls = ["https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-0.18.1-manylinux_2_28_x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "wasmedge_linux_aarch64",
+    build_file_content = _WASMEDGE_UNIX_BUILD,
+    sha256 = "06778876947a0ce3d3d747661ccbd5b3a65de82ef6f34e94cd8ac59dd272d430",
+    urls = ["https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-0.18.1-manylinux_2_28_aarch64.tar.gz"],
+)
+
+http_archive(
+    name = "wasmedge_darwin_arm64",
+    build_file_content = _WASMEDGE_UNIX_BUILD,
+    sha256 = "32165a058abee03718f8fa3b7ffd64e5133443486f54a5b79221910fb1ae0628",
+    urls = ["https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-0.18.1-darwin_arm64.tar.gz"],
+)
+
+http_archive(
+    name = "wasmedge_darwin_x86_64",
+    build_file_content = _WASMEDGE_UNIX_BUILD,
+    sha256 = "c0dff63d5171a4fa24732761348b07972d82cc07dbabb67ca6ef2c8e65aa3689",
+    urls = ["https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-0.18.1-darwin_x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "wasmedge_windows_x86_64",
+    build_file_content = _WASMEDGE_WINDOWS_BUILD,
+    sha256 = "1e298a142a00a079ca2f3e0f036a8ddf7eafef92c12c992accf74eda619fd983",
+    urls = ["https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-0.18.1-windows-msvc.zip"],
 )

@@ -1,41 +1,96 @@
 package wasmedge
 
-// #include <wasmedge/wasmedge.h>
+// #include "shims.h"
 import "C"
+import (
+	"fmt"
+	"sync"
+)
 
+// Validator wraps WasmEdge_ValidatorContext to validate parsed [*ASTModule]
+// instances. It is safe for concurrent use. Validations run one at a time.
 type Validator struct {
-	_inner *C.WasmEdge_ValidatorContext
-	_own   bool
+	h cHandle[*C.WasmEdge_ValidatorContext]
+	// mu guards the native validator, which keeps per-call state.
+	mu sync.Mutex
 }
 
-func NewValidator() *Validator {
-	validator := C.WasmEdge_ValidatorCreate(nil)
-	if validator == nil {
+func deleteValidator(ptr *C.WasmEdge_ValidatorContext) {
+	C.WasmEdge_ValidatorDelete(ptr)
+}
+
+// NewValidator creates an owned [*Validator]. Pass nil for the default
+// configuration.
+func NewValidator(cfg *Config) (*Validator, error) {
+	var cfgPtr *C.WasmEdge_ConfigureContext
+	if cfg != nil {
+		var err error
+		cfgPtr, err = cfg.h.acquireRLock()
+		if err != nil {
+			return nil, err
+		}
+		defer cfg.h.releaseRLock()
+		cfg.mu.RLock()
+		defer cfg.mu.RUnlock()
+	}
+	ptr := C.WasmEdge_ValidatorCreate(cfgPtr)
+	if ptr == nil {
+		return nil, ErrAllocationFailed
+	}
+	v := &Validator{}
+	v.h.initOwned(v, ptr, deleteValidator, nil)
+	return v, nil
+}
+
+// Close releases the native WasmEdge_ValidatorContext if v owns it.
+func (v *Validator) Close() error {
+	if v == nil {
 		return nil
 	}
-	return &Validator{_inner: validator, _own: true}
+	return v.h.closeWith(deleteValidator)
 }
 
-func NewValidatorWithConfig(conf *Configure) *Validator {
-	validator := C.WasmEdge_ValidatorCreate(conf._inner)
-	if validator == nil {
-		return nil
+// Validate checks an [*ASTModule] against the WebAssembly specification and
+// enabled proposals. The validator of a VM also waits for the VM's own
+// operations, which validate with it. WasmEdge writes the module in place when
+// it validates the module, as [VM.RegisterAST] does. For this reason, Validate
+// waits for the other uses of ast, such as an instantiation of ast. In a host
+// callback, Validate returns [ErrWrongVMWorkflow] while such a use runs,
+// because the caller of the callback can be that use.
+func (v *Validator) Validate(ast *ASTModule) error {
+	if ast == nil {
+		return fmt.Errorf("%w: nil ASTModule", ErrInvalidArgument)
 	}
-	return &Validator{_inner: validator, _own: true}
-}
+	// Native validation writes the module in place.
+	astPtr, releaseAST, err := ast.write()
+	if err != nil {
+		return err
+	}
+	defer releaseAST()
+	if vm, ok := v.h.currentOwner().(*VM); ok {
+		vmPtr, err := vm.acquireOperation()
+		if err != nil {
+			return err
+		}
+		defer vm.h.releaseRLock()
+		unlock, err := vm.lock(vmPtr, exclusiveAccess)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	} else {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+	}
+	ptr, err := v.h.acquireRLock()
+	if err != nil {
+		return err
+	}
+	defer v.h.releaseRLock()
 
-func (self *Validator) Validate(ast *AST) error {
-	res := C.WasmEdge_ValidatorValidate(self._inner, ast._inner)
-	if !C.WasmEdge_ResultOK(res) {
-		return newError(res)
+	if err := checkResult(C.WasmEdge_ValidatorValidate(ptr, astPtr)); err != nil {
+		return err
 	}
+	ast.validated.Store(true)
 	return nil
-}
-
-func (self *Validator) Release() {
-	if self._own {
-		C.WasmEdge_ValidatorDelete(self._inner)
-	}
-	self._inner = nil
-	self._own = false
 }

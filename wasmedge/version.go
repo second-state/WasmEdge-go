@@ -1,20 +1,33 @@
 package wasmedge
 
-// #include <wasmedge/wasmedge.h>
+// #include "shims.h"
 import "C"
 
-func GetVersion() string {
+const (
+	// SupportedVersion is the WasmEdge C API version that this package
+	// targets.
+	SupportedVersion      = "0.18.1"
+	SupportedVersionMajor = 0
+	SupportedVersionMinor = 18
+	SupportedVersionPatch = 1
+)
+
+// Version returns the runtime version string that libwasmedge reports.
+func Version() string {
 	return C.GoString(C.WasmEdge_VersionGet())
 }
 
-func GetVersionMajor() uint {
-	return uint(C.WasmEdge_VersionGetMajor())
+// VersionMajor returns the runtime major version that libwasmedge reports.
+func VersionMajor() uint32 {
+	return uint32(C.WasmEdge_VersionGetMajor())
 }
 
-func GetVersionMinor() uint {
-	return uint(C.WasmEdge_VersionGetMinor())
+// VersionMinor returns the runtime minor version that libwasmedge reports.
+func VersionMinor() uint32 {
+	return uint32(C.WasmEdge_VersionGetMinor())
 }
 
-func GetVersionPatch() uint {
-	return uint(C.WasmEdge_VersionGetPatch())
+// VersionPatch returns the runtime patch version that libwasmedge reports.
+func VersionPatch() uint32 {
+	return uint32(C.WasmEdge_VersionGetPatch())
 }
