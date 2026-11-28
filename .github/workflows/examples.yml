@@ -24,10 +24,10 @@ jobs:
         go: [ '1.27.x' ]
     name: Run in-tree examples on Ubuntu 26.04 with Go ${{ matrix.go }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
 

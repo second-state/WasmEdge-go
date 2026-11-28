@@ -27,9 +27,9 @@ jobs:
         go: [ '1.27.x' ]
     name: Build & Test WasmEdge-go on Ubuntu 26.04 x86_64 with Go ${{ matrix.go }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
       - name: Check Go version
@@ -59,9 +59,9 @@ jobs:
         go: [ '1.27.x' ]
     name: Build & Test WasmEdge-go on macOS 26 arm64 with Go ${{ matrix.go }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
       - name: Check Go version
