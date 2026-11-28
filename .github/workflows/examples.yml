@@ -16,13 +16,13 @@ on:
 
 jobs:
   run_examples_ubuntu:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       CGO_ENABLED: 1
     strategy:
       matrix:
         go: [ '1.27.x' ]
-    name: Run in-tree examples on Ubuntu 24.04 with Go ${{ matrix.go }}
+    name: Run in-tree examples on Ubuntu 26.04 with Go ${{ matrix.go }}
     steps:
       - uses: actions/checkout@v6
 
