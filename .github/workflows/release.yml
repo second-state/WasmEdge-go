@@ -21,13 +21,23 @@ jobs:
           fetch-depth: 0
       - name: Get version
         id: prep
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          awk -v tag="$RELEASE_TAG" '
+            /^### / {
+              if (found) exit
+              found = ($2 == tag)
+            }
+            found { print }
+            END { if (!found) exit 1 }
+          ' Changelog.md > release-notes.md
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: WasmEdge Go ${{ steps.prep.outputs.version }}
-          body_path: .CurrentChangelog.md
+          body_path: release-notes.md
           draft: true
           prerelease: true
