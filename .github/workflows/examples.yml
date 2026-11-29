@@ -17,6 +17,7 @@ on:
 jobs:
   run_examples_ubuntu:
     runs-on: ubuntu-26.04
+    timeout-minutes: 20
     env:
       CGO_ENABLED: 1
     strategy:
@@ -51,6 +52,7 @@ jobs:
 
   run_examples_macos:
     runs-on: macos-26
+    timeout-minutes: 20
     env:
       CGO_ENABLED: 1
     strategy:
