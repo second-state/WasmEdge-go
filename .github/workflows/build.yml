@@ -19,67 +19,62 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       CGO_ENABLED: 1
-      USE_BAZEL_VERSION: 7.4.1
     strategy:
       matrix:
-        go: [ '1.22.x', '1.23.x' ]
-    name: Build WasmEdge-go on Ubuntu 24.04 x86_64 with Go ${{ matrix.go }}
+        go: [ '1.27.x' ]
+    name: Build & Test WasmEdge-go on Ubuntu 24.04 x86_64 with Go ${{ matrix.go }}
     steps:
       - uses: actions/checkout@v6
-      - name: Install go
+      - name: Install Go
         uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
-      - name: Check go version
+      - name: Check Go version
         run: go version
-      - name: Install wasmedge
+      - name: Install WasmEdge 0.18.1
+        shell: bash
         run: |
-          wget -qO- https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.14.0
-      - name: Build WasmEdge-go
+          wget -qO- https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.18.1
+      - name: Vet, Build, and Test (Go Toolchain)
         run: |
           source $HOME/.wasmedge/env
-          go build ./wasmedge/
+          go vet ./...
+          go build ./...
+          go test -race -v -count=1 ./...
       - name: Bazel Test
         run: |
           bazel test //... \
             --test_output=errors \
-            --copt="-I$HOME/.wasmedge/include" \
-            --linkopt="-L$HOME/.wasmedge/lib" \
-            --action_env=LD_LIBRARY_PATH=$HOME/.wasmedge/lib \
-            --action_env=DYLD_LIBRARY_PATH=$HOME/.wasmedge/lib \
-            --@io_bazel_rules_go//go/config:pure=false
+            --@rules_go//go/config:pure=false
 
   build_macos:
     runs-on: macos-14
     env:
       CGO_ENABLED: 1
-      USE_BAZEL_VERSION: 7.4.1
     strategy:
       matrix:
-        go: [ '1.22.x', '1.23.x' ]
-    name: Build WasmEdge-go on MacOS 14 x86_64 with Go ${{ matrix.go }}
+        go: [ '1.27.x' ]
+    name: Build & Test WasmEdge-go on macOS 14 arm64 with Go ${{ matrix.go }}
     steps:
       - uses: actions/checkout@v6
-      - name: Install go
+      - name: Install Go
         uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
-      - name: Check go version
+      - name: Check Go version
         run: go version
-      - name: Install wasmedge
+      - name: Install WasmEdge 0.18.1
+        shell: bash
         run: |
-          wget -qO- https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.14.0
-      - name: Build WasmEdge-go
+          wget -qO- https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.18.1
+      - name: Vet, Build, and Test (Go Toolchain)
         run: |
           source $HOME/.wasmedge/env
-          go build ./wasmedge/
-
+          go vet ./...
+          go build ./...
+          go test -race -v -count=1 ./...
       - name: Bazel Test
         run: |
           bazel test //... \
             --test_output=errors \
-            --copt="-I$HOME/.wasmedge/include" \
-            --linkopt="-L$HOME/.wasmedge/lib" \
-            --action_env=LD_LIBRARY_PATH=$HOME/.wasmedge/lib \
-            --action_env=DYLD_LIBRARY_PATH=$HOME/.wasmedge/lib \
-            --@io_bazel_rules_go//go/config:pure=false
+            --@rules_go//go/config:pure=false
