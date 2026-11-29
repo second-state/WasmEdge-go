@@ -5,31 +5,29 @@ on:
     tags:
       - "*"
 
+permissions:
+  contents: write
+
 jobs:
   create:
     name: Create Release
-    runs-on: ubuntu-latest
-    container:
-      image: wasmedge/wasmedge:latest
+    runs-on: ubuntu-26.04
     outputs:
       version: ${{ steps.prep.outputs.version }}
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v2
-    - name: Get version
-      id: prep
-      run: |
-        git config --global --add safe.directory $(pwd)
-        echo ::set-output name=version::$(git describe --tag)
-    - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ github.ref }}
-        release_name: WasmEdge Go ${{ steps.prep.outputs.version }}
-        body_path: .CurrentChangelog.md
-        draft: true
-        prerelease: true
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Get version
+        id: prep
+        run: |
+          echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: WasmEdge Go ${{ steps.prep.outputs.version }}
+          body_path: .CurrentChangelog.md
+          draft: true
+          prerelease: true
