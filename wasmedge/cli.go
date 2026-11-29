@@ -48,6 +48,8 @@ func runDriver(argv []string, compiles, loadsPlugins bool, driver func(C.int, **
 		return -1, err
 	}
 	defer cargv.free()
+	compileGate.RLock()
+	defer compileGate.RUnlock()
 	defer reapplyLogLevel()
 	defer C.wasmedgego_FlushStdout()
 	if compiles {

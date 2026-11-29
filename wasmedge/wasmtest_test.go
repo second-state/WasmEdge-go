@@ -651,6 +651,60 @@ func wasmTableReaderModule() []byte {
 	)
 }
 
+// wasmTrapModule imports env.h: () -> () as function 0, and has one page of
+// memory. It exports these functions:
+//
+//	load(addr i32) i32, store(addr, v i32), div(a, b i32) i32, call_h(),
+//	h_then_load(addr i32) i32, h_then_div(a, b i32) i32, spin(n i64) i64,
+//	h_then_spin(n i64) i64, h_loop(n i64)
+func wasmTrapModule() []byte {
+	spinBody := []byte{
+		0x02, 0x40, 0x03, 0x40, // block loop
+		0x20, 0x00, 0x50, 0x0d, 0x01, // local.get 0, i64.eqz, br_if 1
+		0x20, 0x00, 0x42, 0x01, 0x7d, 0x21, 0x00, // n = n - 1
+		0x0c, 0x00, 0x0b, 0x0b, // br 0, end, end
+		0x20, 0x00, // local.get 0
+	}
+	hLoopBody := []byte{
+		0x02, 0x40, 0x03, 0x40,
+		0x20, 0x00, 0x50, 0x0d, 0x01,
+		0x10, 0x00, // call h
+		0x20, 0x00, 0x42, 0x01, 0x7d, 0x21, 0x00,
+		0x0c, 0x00, 0x0b, 0x0b,
+	}
+	types := encodeSection(1, encodeVec([][]byte{
+		encodeFuncType(nil, nil),                            // 0
+		encodeFuncType([]byte{wtI32}, []byte{wtI32}),        // 1
+		encodeFuncType([]byte{wtI32, wtI32}, nil),           // 2
+		encodeFuncType([]byte{wtI32, wtI32}, []byte{wtI32}), // 3
+		encodeFuncType([]byte{wtI64}, []byte{wtI64}),        // 4
+		encodeFuncType([]byte{wtI64}, nil),                  // 5
+	}))
+	imp := append(encodeName("env"), encodeName("h")...)
+	imp = append(imp, 0x00, 0x00)
+	imports := encodeSection(2, encodeVec([][]byte{imp}))
+	funcs := encodeSection(3, []byte{9, 1, 2, 3, 0, 1, 3, 4, 4, 5})
+	memory := encodeSection(5, []byte{1, 0x00, 0x01})
+	names := []string{"load", "store", "div", "call_h", "h_then_load", "h_then_div", "spin", "h_then_spin", "h_loop"}
+	var exps [][]byte
+	for i, n := range names {
+		exps = append(exps, append(encodeName(n), 0x00, byte(i+1)))
+	}
+	exports := encodeSection(7, encodeVec(exps))
+	codes := encodeSection(10, encodeVec([][]byte{
+		encodeCodeBody(nil, 0x20, 0x00, 0x28, 0x02, 0x00),               // load
+		encodeCodeBody(nil, 0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00),   // store
+		encodeCodeBody(nil, 0x20, 0x00, 0x20, 0x01, 0x6d),               // div
+		encodeCodeBody(nil, 0x10, 0x00),                                 // call_h
+		encodeCodeBody(nil, 0x10, 0x00, 0x20, 0x00, 0x28, 0x02, 0x00),   // h_then_load
+		encodeCodeBody(nil, 0x10, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6d),   // h_then_div
+		encodeCodeBody(nil, spinBody...),                                // spin
+		encodeCodeBody(nil, append([]byte{0x10, 0x00}, spinBody...)...), // h_then_spin
+		encodeCodeBody(nil, hLoopBody...),                               // h_loop
+	}))
+	return assembleModule(types, imports, funcs, memory, exports, codes)
+}
+
 // wasmI31Module imports env.h: () -> (ref null i31) and
 // env.hx: (externref) -> (). It exports these functions:
 //   - "mk": (i32) -> (ref i31), an i31 of its argument

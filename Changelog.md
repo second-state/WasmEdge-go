@@ -8,7 +8,7 @@ Breaking Changes:
   * Replaced all `Release()` methods with `Close() error` (`io.Closer`). You can call `Close` more than one time, and from more than one goroutine. If the program does not close a resource, `runtime.AddCleanup` frees it. A borrowed view keeps its owner alive.
   * Replaced the untyped `interface{}` parameters and results with the typed `Value` struct. These functions make a `Value`: `I32`, `U32`, `I64`, `U64`, `F32`, `F64`, `V128Val`, `FuncRefVal`, `ExternRefVal`, `NullFuncRef`, and `NullExternRef`. These generic methods of Go 1.27 read and write typed values: `(Value).Get[T]()`, `(Value).MustGet[T]()`, `(*Memory).ReadVal[T]()`, `(*Memory).WriteVal[T]()`, `(*Global).GetVal[T]()`, and `(*Global).SetVal[T]()`.
   * Removed the deprecated `ExecuteBindgen` and `ExecuteBindgenRegistered`, and all uses of `reflect.SliceHeader` and `_GoStringPtr`.
-  * Replaced the `Result` error values with `*Error`, `ErrCategory`, and `ErrCode`, which work with `errors.Is` and `errors.As`. A Go `error` from a `HostFunc` goes through the guest code to the caller. The binding recovers a panic in a `HostFunc`, and the caller gets an error that wraps a `*HostPanicError`. In `RunModeJIT`, `RunModeLazyJIT`, and `RunModeAOT`, a nil dereference in Go code while compiled guest code runs still ends the process.
+  * Replaced the `Result` error values with `*Error`, `ErrCategory`, and `ErrCode`, which work with `errors.Is` and `errors.As`. A Go `error` from a `HostFunc` goes through the guest code to the caller. The binding recovers a panic in a `HostFunc`, and the caller gets an error that wraps a `*HostPanicError`. In `RunModeJIT`, `RunModeLazyJIT`, and `RunModeAOT`, a nil dereference in Go code while compiled guest code runs still ends the process. To prevent this, call `EnableFaultRouting`.
   * Replaced the many constructor variants, such as `NewVMWithConfigAndStore` and `NewExecutorWithConfigAndStatistics`, with functional options of `NewConfig`, `NewVM`, and `NewExecutor`, and with `WASIConfig`.
   * `Module.AddFunction`, `Module.AddTable`, `Module.AddMemory`, and `Module.AddGlobal` now return an `error`. If they fail, the caller keeps ownership of the argument. This matches how WasmEdge 0.18.x finalizes modules.
   * The `Limits`, `Memory`, and `Table` APIs use `uint64` sizes and offsets, and support `Memory64`. `*Memory` implements `io.ReaderAt` and `io.WriterAt`.
@@ -280,6 +280,10 @@ Features:
 * Added cancellation and timeouts through a `context.Context`: `VM.ExecuteContext`, `VM.ExecuteRegisteredContext`, `VM.RunFileContext`, `VM.RunBytesContext`, `VM.RunASTContext`, `Executor.InvokeContext`, and `Async.WaitContext`.
 * Added configuration APIs of WasmEdge 0.18.1: `Standard` (`StandardWasm1`, `StandardWasm2`, `StandardWasm3`), `RunMode` (`RunModeInterpreter`, `RunModeJIT`, `RunModeAOT`, `RunModeLazyJIT`), `MaxStackSize`, `AllowAFUNIX`, and `CompilerInterruptible`.
 * Added structured logging: `SetLogLevel`, `SetLogCallback`, and `SetSlogLogger` for `log/slog`.
+* Added the opt-in `EnableFaultRouting`. With it, Go handles a nil dereference in Go code while compiled guest code runs. It also prevents a race in WasmEdge 0.18.1 that can end the process when concurrent compiled code traps.
+  * It keeps one OS thread parked for the life of the process.
+  * It works on Linux and macOS, on arm64 and x86-64, with a WasmEdge built with LLVM.
+  * It covers only the Go code of the main executable, not the Go code of plugins or `-linkshared` libraries.
 * Added these APIs:
   * `Loader.Serialize`
   * `NewModuleWithData` and `Module.HostData`

@@ -532,9 +532,36 @@ func NewExecutor(opts ...ExecutorOption) (*Executor, error) {
 var (
 	guestCallsMu sync.Mutex
 	guestCalls   int
+	// guestCallsOpen wakes the guest calls that wait for fault routing to
+	// start.
+	guestCallsOpen = sync.NewCond(&guestCallsMu)
 )
 
 func init() { C.wasmedgego_SaveFaultHandlers() }
+
+// waitWhile runs while its caller holds cond.L. The cancellation callback
+// also takes cond.L, so the loop cannot miss a wakeup between the check and
+// Wait.
+func waitWhile(ctx context.Context, cond *sync.Cond, busy func() bool) error {
+	if ctx != nil && ctx.Done() != nil && busy() {
+		stop := context.AfterFunc(ctx, func() {
+			cond.L.Lock()
+			cond.Broadcast()
+			cond.L.Unlock()
+		})
+		defer stop()
+	}
+	for busy() {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cond.Wait()
+	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
 
 // beginGuestCall starts a guest call. It holds the shared metering
 // configuration, and it counts the call for the native fault handlers. It
@@ -551,6 +578,13 @@ func beginGuestCall(ctx context.Context, ptr *C.WasmEdge_ExecutorContext) (func(
 		}
 	}
 	guestCallsMu.Lock()
+	if err := waitWhile(ctx, guestCallsOpen, func() bool {
+		return faultRoutingStarts && !bool(C.wasmedgego_ParksFaultRouter())
+	}); err != nil {
+		guestCallsMu.Unlock()
+		endCost()
+		return nil, err
+	}
 	if guestCalls == 0 {
 		// SIG_DFL can belong to the program only when no guest call runs
 		// and nothing compiles. At other times, SIG_DFL can come from a

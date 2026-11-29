@@ -154,7 +154,8 @@ func (h HostRegistration) String() string {
 //
 // WasmEdge 0.18.1 can also restore the default action of these signals while
 // another thread still runs compiled code. As a result, if several goroutines
-// run compiled code, a trap can end the process.
+// run compiled code, a trap can end the process. [EnableFaultRouting] avoids
+// both problems.
 type RunMode uint32
 
 const (

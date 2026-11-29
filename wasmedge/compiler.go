@@ -5,6 +5,7 @@ import "C"
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -29,6 +30,21 @@ type Compiler struct {
 	// The native compiler validates with its own per-call state.
 	mu sync.Mutex
 }
+
+// compileGate blocks compilations while EnableFaultRouting starts. It also
+// blocks the compilations of the CLI drivers. The reason is that LLVM
+// installs handlers of the fault signals while it compiles and links.
+var compileGate sync.RWMutex
+
+// faultRoutingOn reports whether the fault router handles the fault signals.
+// WasmEdge then never removes its handlers, which the router sends faults to.
+var faultRoutingOn atomic.Bool
+
+// faultRoutingStarts makes new guest calls wait while EnableFaultRouting
+// starts. The call that EnableFaultRouting parks does not wait. The reason is
+// that a guest call that ends meanwhile can remove WasmEdge's handlers and
+// the router. guestCallsMu guards faultRoutingStarts.
+var faultRoutingStarts bool
 
 func deleteCompiler(ptr *C.WasmEdge_CompilerContext) {
 	C.WasmEdge_CompilerDelete(ptr)
@@ -90,6 +106,8 @@ func (c *Compiler) CompileFile(inPath, outPath string) error {
 	}
 	defer C.free(unsafe.Pointer(cout))
 
+	compileGate.RLock()
+	defer compileGate.RUnlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ptr, err := c.h.acquireRLock()
@@ -115,6 +133,8 @@ func (c *Compiler) CompileBytes(wasm []byte, outPath string) error {
 	}
 	defer C.free(unsafe.Pointer(cout))
 
+	compileGate.RLock()
+	defer compileGate.RUnlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ptr, err := c.h.acquireRLock()
@@ -148,8 +168,15 @@ func beginCompile() func() {
 	if compilations++; compilations == 1 {
 		// Guest code that runs can leave SIG_DFL installed. The default
 		// action belongs to the program only when no guest call runs and
-		// nothing compiles.
-		C.wasmedgego_AdoptFaultHandlers(C.bool(guestCalls != 0))
+		// nothing compiles. Once routing is on, the router sends the faults
+		// of Go code to the base handlers. A handler that the program
+		// installs once routing is on passes faults to the router, so it
+		// must not become a base handler.
+		if guestCalls == 0 {
+			C.wasmedgego_AdoptFaultHandlers(false)
+		} else if !faultRoutingOn.Load() {
+			C.wasmedgego_AdoptFaultHandlers(true)
+		}
 		C.wasmedgego_SaveCompileHandlers()
 	}
 	return endCompile
@@ -161,9 +188,10 @@ func endCompile() {
 	if compilations--; compilations != 0 {
 		return
 	}
-	// WasmEdge's handlers of the fault signals belong to the guest code that
-	// runs. WasmEdge removes these handlers itself.
-	faults := guestCalls == 0
+	// Unless the router handles the fault signals, WasmEdge's handlers of
+	// these signals belong to the guest code that runs. WasmEdge removes
+	// these handlers itself.
+	faults := guestCalls == 0 || faultRoutingOn.Load()
 	C.wasmedgego_RestoreCompileHandlers(C.bool(faults))
 	// A signal during the compilation runs the one-shot handler of LLVM,
 	// which restores what it saved. This can be the default action that a

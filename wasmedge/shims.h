@@ -74,6 +74,12 @@ void wasmedgego_DrainCancellation(
 bool wasmedgego_WASIResolveFd(int32_t fd, bool custom, uint64_t *handler);
 void wasmedgego_SaveFaultHandlers(void);
 void wasmedgego_RestoreFaultHandlers(void);
+bool wasmedgego_PrepareFaultRouting(void);
+bool wasmedgego_InstallFaultRouter(void);
+bool wasmedgego_EnsureFaultRouter(void);
+void wasmedgego_ForgetFaultRouter(void);
+void wasmedgego_SetParksFaultRouter(bool parks);
+bool wasmedgego_ParksFaultRouter(void);
 
 // shims.c implements these gateways from the hooks before and after host
 // functions to Go exports.

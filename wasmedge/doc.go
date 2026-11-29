@@ -209,6 +209,10 @@
 // return across the WebAssembly boundary. You can unwrap them with
 // [errors.Is] and [errors.As].
 //
+// In compiled run modes, a nil dereference in Go code while guest code runs
+// ends the process, unless the program calls [EnableFaultRouting]. See
+// [RunMode].
+//
 // # Context and Cancellation
 //
 // These methods support standard [context.Context] cancellation and
