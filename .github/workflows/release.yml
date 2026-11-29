@@ -12,6 +12,7 @@ jobs:
   create:
     name: Create Release
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.prep.outputs.version }}
     steps:
