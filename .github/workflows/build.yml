@@ -1,7 +1,10 @@
 name: build
 
+# A concurrency group keeps only one pending run, and cancels an older run
+# that waits. For this reason, only the runs of one pull request share a
+# group. The newest of these runs cancels the others.
 concurrency:
-  group: build-${{ github.head_ref }}
+  group: build-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 on:
