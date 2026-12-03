@@ -1,0 +1,8 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "wasmfixtures",
+    srcs = ["fixtures.go"],
+    importpath = "github.com/second-state/WasmEdge-go/examples/internal/wasmfixtures",
+    visibility = ["//examples:__subpackages__"],
+)

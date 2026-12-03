@@ -1,2 +1,55 @@
 load("@gazelle//:def.bzl", "gazelle")
+
 gazelle(name = "gazelle")
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_arm64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_x86_64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "windows_x86_64",
+    constraint_values = [
+        "@platforms//os:windows",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+alias(
+    name = "wasmedge_c",
+    actual = select({
+        ":linux_x86_64": "@wasmedge_linux_x86_64//:wasmedge_c",
+        ":linux_aarch64": "@wasmedge_linux_aarch64//:wasmedge_c",
+        ":darwin_arm64": "@wasmedge_darwin_arm64//:wasmedge_c",
+        ":darwin_x86_64": "@wasmedge_darwin_x86_64//:wasmedge_c",
+        ":windows_x86_64": "@wasmedge_windows_x86_64//:wasmedge_c",
+    }),
+    visibility = ["//visibility:public"],
+)

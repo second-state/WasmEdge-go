@@ -1,9 +1,10 @@
 package wasmedge
 
 /*
-#cgo linux LDFLAGS: -lwasmedge
+#cgo linux LDFLAGS: -lwasmedge -ldl
 #cgo darwin LDFLAGS: -lwasmedge
+#cgo windows LDFLAGS: -lwasmedge
 
-#include <wasmedge/wasmedge.h>
+#include "shims.h"
 */
 import "C"
