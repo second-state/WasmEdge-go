@@ -10,22 +10,21 @@ import "slices"
 // plugins for --version, so [LoadPluginFromPath], [LoadPluginsDefaultPaths]
 // and [InitWASINN] wait for it to return.
 func RunCompilerCLI(argv []string) (int, error) {
-	return runDriver(argv, true, false, func(argc C.int, argv **C.char) C.int { return C.WasmEdge_Driver_Compiler(argc, argv) })
+	return runDriver(argv, true, false, func(args *cStringArray) int {
+		return int(C.WasmEdge_Driver_Compiler(C.int(args.len()), args.ptr()))
+	})
 }
 
-// RunToolCLI invokes WasmEdge's built-in runtime CLI driver. First, it loads
-// the plugins of the default paths, as [LoadPluginsDefaultPaths] does. This
-// load waits for the calls that use plugins, such as [NewVM].
-//
-// While its program runs, the calls that use plugins can also run. But
-// [LoadPluginFromPath], LoadPluginsDefaultPaths and [InitWASINN] wait for it
-// to return. The calls that come after one of them also wait.
-//
-// The driver sets the plugin options in argv, such as --nn-preload, when it
-// starts. It does not wait for the calls that create modules of those
-// plugins.
+// RunToolCLI invokes WasmEdge's built-in runtime CLI driver. The driver loads
+// plugins from the default paths and sets plugin options such as --nn-preload.
+// Until it returns, other CLI drivers and calls that load or list plugins,
+// configure WASI-NN, or create plugin modules wait. This includes [NewVM],
+// [VM.Cleanup], and [Plugin.CreateModule]. While a Cleanup waits, the calls of
+// its VM and the registrations in its store also wait.
 func RunToolCLI(argv []string) (int, error) {
-	return runDriver(argv, false, true, func(argc C.int, argv **C.char) C.int { return C.WasmEdge_Driver_Tool(argc, argv) })
+	return runDriver(argv, false, true, func(args *cStringArray) int {
+		return int(C.WasmEdge_Driver_Tool(C.int(args.len()), args.ptr()))
+	})
 }
 
 // RunUnifiedCLI invokes WasmEdge's unified CLI driver (`wasmedge`). It loads
@@ -34,7 +33,9 @@ func RunUnifiedCLI(argv []string) (int, error) {
 	// Only its compile subcommand links code. Any argument that names this
 	// subcommand counts.
 	compiles := len(argv) > 1 && slices.Contains(argv[1:], "compile")
-	return runDriver(argv, compiles, true, func(argc C.int, argv **C.char) C.int { return C.WasmEdge_Driver_UniTool(argc, argv) })
+	return runDriver(argv, compiles, true, func(args *cStringArray) int {
+		return int(C.WasmEdge_Driver_UniTool(C.int(args.len()), args.ptr()))
+	})
 }
 
 // runDriver runs a CLI driver. The driver can run compiled code, sets the
@@ -42,14 +43,30 @@ func RunUnifiedCLI(argv []string) (int, error) {
 // can also compile and link code. While it compiles and links code, LLVM
 // installs signal handlers. The binding replaces these handlers once no
 // compilation runs.
-func runDriver(argv []string, compiles, loadsPlugins bool, driver func(C.int, **C.char) C.int) (int, error) {
+func runDriver(argv []string, compiles, setsPluginOptions bool, driver func(*cStringArray) int) (int, error) {
 	cargv, err := newCStringArray(argv, "argv")
 	if err != nil {
 		return -1, err
 	}
 	defer cargv.free()
-	defer reapplyLogLevel()
 	defer C.wasmedgego_FlushStdout()
+	// The runtime and unified drivers load plugins and write shared options
+	// during argument parsing. The C API parses and runs in one call.
+	// The compiler driver only reads the plugin list for --version.
+	if setsPluginOptions {
+		pluginMu.Lock()
+		defer pluginMu.Unlock()
+	} else {
+		pluginMu.RLock()
+		defer pluginMu.RUnlock()
+	}
+	// Restore the log level before the next driver can take the lock and set
+	// its own level.
+	defer reapplyLogLevel()
+	// Do not count the driver while it waits for pluginMu. The program of
+	// another driver can hold this lock for a long time. Until the counts are
+	// zero, the binding does not restore the signal handlers that native code
+	// replaced.
 	if compiles {
 		defer beginCompile()()
 	}
@@ -58,18 +75,5 @@ func runDriver(argv []string, compiles, loadsPlugins bool, driver func(C.int, **
 		return -1, err
 	}
 	defer endGuest()
-	// The runtime and unified drivers load the plugins of the default paths
-	// when they start. Load these plugins first, so that the driver finds
-	// them loaded and changes nothing. After that, the driver only reads the
-	// plugin list while its program runs, like every driver that lists the
-	// plugins for --version. Other readers can read the list at the same
-	// time.
-	if loadsPlugins {
-		pluginMu.Lock()
-		C.WasmEdge_PluginLoadWithDefaultPaths()
-		pluginMu.Unlock()
-	}
-	pluginMu.RLock()
-	defer pluginMu.RUnlock()
-	return int(driver(C.int(cargv.len()), cargv.ptr())), nil
+	return driver(cargv), nil
 }

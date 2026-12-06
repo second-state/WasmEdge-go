@@ -1,9 +1,7 @@
 package wasmedge
 
 import (
-	"os"
-	"path/filepath"
-	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -53,62 +51,137 @@ func TestRuntimeDriversWaitForPluginReaders(t *testing.T) {
 	}
 }
 
-// spinModule returns a module that exports _start. _start decrements an i64
-// from 10^8 to 0, which takes about a second in the interpreter.
-func spinModule() []byte {
-	section := func(id byte, payload ...byte) []byte {
-		return append([]byte{id, byte(len(payload))}, payload...)
+// TestWaitsForPluginsHoldNoOtherLock checks NewVM and Cleanup while a CLI
+// driver holds pluginMu. The driver holds this lock as long as its program
+// runs. While NewVM or Cleanup waits for the driver, other calls that do not
+// use plugins must not wait too.
+func TestWaitsForPluginsHoldNoOtherLock(t *testing.T) {
+	for name, call := range map[string]func(*VM, *Store, *Config) error{
+		"VM.Cleanup": func(vm *VM, _ *Store, _ *Config) error { return vm.Cleanup() },
+		"NewVM": func(_ *VM, store *Store, cfg *Config) error {
+			vm, err := NewVM(WithStore(store), WithConfig(cfg))
+			if err != nil {
+				return err
+			}
+			return vm.Close()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			vm, err := NewVM()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer vm.Close()
+			store, err := NewStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			cfg, err := NewConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cfg.Close()
+			exec, err := NewExecutor()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exec.Close()
+			mod, err := NewModule("m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mod.Close()
+
+			pluginMu.Lock()
+			unlock := sync.OnceFunc(pluginMu.Unlock)
+			defer unlock()
+			called := make(chan error, 1)
+			go func() { called <- call(vm, store, cfg) }()
+			// Give the call time to reach its wait for pluginMu.
+			time.Sleep(50 * time.Millisecond)
+			for other, use := range map[string]func() error{
+				"the registration of a module": func() error { return exec.RegisterImport(store, mod) },
+				"the deletion of a store": func() error {
+					unrelated, err := NewStore()
+					if err != nil {
+						return err
+					}
+					return unrelated.Close()
+				},
+				"a change of the configuration": func() error { return cfg.SetMaxMemoryPages(1) },
+			} {
+				used := make(chan error, 1)
+				go func() { used <- use() }()
+				select {
+				case err := <-used:
+					if err != nil {
+						t.Errorf("%s = %v", other, err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Errorf("%s waited for the driver", other)
+				}
+			}
+			select {
+			case err := <-called:
+				t.Fatalf("%s returned %v while a driver ran", name, err)
+			default:
+			}
+			unlock()
+			if err := <-called; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
-	body := []byte{
-		1, 1, 0x7e, // one i64 local
-		0x42, 0x80, 0xc2, 0xd7, 0x2f, 0x21, 0x00, // local 0 = 10^8
-		0x02, 0x40, 0x03, 0x40, // block loop
-		0x20, 0x00, 0x50, 0x0d, 0x01, // br_if 1 (local 0 == 0)
-		0x20, 0x00, 0x42, 0x01, 0x7d, 0x21, 0x00, // local 0 -= 1
-		0x0c, 0x00, 0x0b, 0x0b, // br 0, end, end
-		0x0b, // end
-	}
-	wasm := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
-	wasm = append(wasm, section(1, 1, 0x60, 0, 0)...)                                   // type 0: () -> ()
-	wasm = append(wasm, section(3, 1, 0)...)                                            // function 0: type 0
-	wasm = append(wasm, section(7, 1, 6, '_', 's', 't', 'a', 'r', 't', 0, 0)...)        // export _start
-	wasm = append(wasm, section(10, append([]byte{1, byte(len(body))}, body...)...)...) // code
-	return wasm
 }
 
-// TestPluginReadersDoNotWaitForARunningDriver checks that the plugin readers
-// do not wait for the program of a runtime driver. A runtime driver loads
-// plugins when it starts, and then runs its program. The plugin readers,
-// such as NewVM and PluginNames, wait for the load, but not for the program.
-func TestPluginReadersDoNotWaitForARunningDriver(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "spin.wasm")
-	if err := os.WriteFile(path, spinModule(), 0o600); err != nil {
-		t.Fatal(err)
+// Probe the lock inside the driver call so that locking only the initial
+// plugin load cannot satisfy the test. Probe it again when the driver restores
+// the log level of the program. If another driver can start before that, it
+// loses the level that its own arguments set.
+func TestDriverPluginLock(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		compiles, setsPluginOptions bool
+	}{
+		{"compiler", true, false},
+		{"tool", false, true},
+		{"unified compile", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := func(when string) {
+				if pluginMu.TryLock() {
+					pluginMu.Unlock()
+					t.Errorf("a plugin writer could enter %s", when)
+				}
+				reader := pluginMu.TryRLock()
+				if reader {
+					pluginMu.RUnlock()
+				}
+				if wantReader := !tc.setsPluginOptions; reader != wantReader {
+					t.Errorf("a plugin reader could enter %s = %t, want %t", when, reader, wantReader)
+				}
+			}
+			original := setNativeLogLevel
+			defer func() { setNativeLogLevel = original }()
+			restored := false
+			setNativeLogLevel = func(level int32) {
+				restored = true
+				probe("before the log level is back")
+				original(level)
+			}
+			code, err := runDriver(nil, tc.compiles, tc.setsPluginOptions, func(*cStringArray) int {
+				probe("during the driver call")
+				return 0
+			})
+			if err != nil || code != 0 {
+				t.Fatalf("runDriver = %d, %v", code, err)
+			}
+			if !restored {
+				t.Error("the driver did not restore the log level")
+			}
+		})
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if code, err := RunToolCLI([]string{"wasmedge", path}); code != 0 || err != nil {
-			t.Errorf("RunToolCLI = %d, %v", code, err)
-		}
-	}()
-	// Wait until the driver holds the plugin lock.
-	for pluginMu.TryLock() {
-		pluginMu.Unlock()
-		select {
-		case <-done:
-			t.Fatal("the driver ended before it took the plugin lock")
-		default:
-		}
-		runtime.Gosched()
-	}
-	PluginNames()
-	select {
-	case <-done:
-		t.Error("PluginNames waited for the program of the driver")
-	default:
-	}
-	<-done
 }
 
 // TestCreatorsOfPluginModulesFirstCreateTheWASILoggers checks each operation

@@ -15,9 +15,14 @@ import (
 //   - the creation of a VM, which registers the modules of the plugins
 //   - the cleanup of a VM, which also registers these modules
 //
-// pluginMu also orders InitWASINN against the creation of plugin modules.
-// InitWASINN rewrites options of the wasi_nn plugin, and the creation of a
-// plugin module reads these options.
+// InitWASINN and the runtime and unified CLI drivers also hold the write
+// lock when setting plugin options. NewVM, VM.Cleanup, and Plugin.CreateModule
+// hold the read lock while their native constructors read these options.
+//
+// A CLI driver holds the lock as long as its program runs. For this reason,
+// do not wait for pluginMu while you hold a lock that calls without plugins
+// need, such as storeNameStorage. Host callbacks can load plugins, so do not
+// wait for guest code while you hold pluginMu.
 var pluginMu sync.RWMutex
 
 // These variables tell if the loggers of the wasi_logging plugin exist.

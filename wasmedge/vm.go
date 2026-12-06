@@ -219,13 +219,16 @@ func NewVM(opts ...VMOption) (*VM, error) {
 			return nil, err
 		}
 		registrations = vo.store.registration
-		finish, err := registrations.beginAddingBuiltIns()
-		if err != nil {
-			releaseStore()
-			return nil, err
-		}
-		defer finish()
 	}
+	endReset, err := registrations.lockForNewVM()
+	if err != nil {
+		if releaseStore != nil {
+			releaseStore()
+		}
+		return nil, err
+	}
+	defer endReset()
+	createWASILoggers()
 
 	// Native code registers the built-in modules of the VM in a shared store
 	// under the names that are free. The deletion of a module frees its name,
@@ -245,10 +248,7 @@ func NewVM(opts ...VMOption) (*VM, error) {
 	}
 	var ptr *C.WasmEdge_VMContext
 	if vo.store == nil || !settings.isolated() {
-		pluginMu.RLock()
-		createWASILoggers()
 		ptr = C.WasmEdge_VMCreate(cfgPtr, storePtr)
-		pluginMu.RUnlock()
 	}
 	if vo.cfg != nil {
 		vo.cfg.mu.RUnlock()
@@ -256,6 +256,7 @@ func NewVM(opts ...VMOption) (*VM, error) {
 	if storePtr != nil {
 		storeNameStorage.RUnlock()
 	}
+	pluginMu.RUnlock()
 	if ptr == nil {
 		if releaseStore != nil {
 			releaseStore()
@@ -805,14 +806,16 @@ func (vm *VM) cleanup(ptr *C.WasmEdge_VMContext) error {
 	vm.reg.mu.Unlock()
 
 	forgetWASIModule(ptr)
-	storeNameStorage.Lock()
+	// Every deletion of a module, a store, or a VM needs storeNameStorage, so
+	// take it last. The waits for a parse and for a CLI driver can be long.
 	vm.loaderReset.Lock()
 	pluginMu.RLock()
 	createWASILoggers()
+	storeNameStorage.Lock()
 	C.WasmEdge_VMCleanup(ptr)
+	storeNameStorage.Unlock()
 	pluginMu.RUnlock()
 	vm.loaderReset.Unlock()
-	storeNameStorage.Unlock()
 	closeLinks(views)
 	r.mu.Lock()
 	clear(r.modules)

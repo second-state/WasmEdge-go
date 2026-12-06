@@ -397,6 +397,28 @@ func (r *storeRegistrations) beginAddingBuiltIns() (func(), error) {
 	return r.endReset, nil
 }
 
+// lockForNewVM takes pluginMu for reading and excludes registrations as
+// beginAddingBuiltIns does. It does not wait for one of them while it holds
+// the other:
+//   - A CLI driver holds pluginMu as long as its program runs. Registrations
+//     must not wait for that program.
+//   - A registration runs a start function, whose host callbacks can load
+//     plugins.
+func (r *storeRegistrations) lockForNewVM() (endReset func(), err error) {
+	for {
+		endReset, err := r.beginAddingBuiltIns()
+		if err != nil {
+			return nil, err
+		}
+		if pluginMu.TryRLock() {
+			return endReset, nil
+		}
+		endReset()
+		pluginMu.RLock() // Wait for the holder.
+		pluginMu.RUnlock()
+	}
+}
+
 // beginClearing excludes all users while a VM unregisters every module. The
 // caller holds the exclusive gate of the VM. For this reason, it must not
 // wait for calls or registrations, which can need that gate. It also must
