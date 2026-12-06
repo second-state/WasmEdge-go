@@ -69,7 +69,7 @@ Breaking Changes:
   * `Close` of the views from `VM.Statistics` and `VM.Store` does nothing.
   * Removed `Module.InitWasmEdgeProcess`. WasmEdge no longer provides the `wasmedge_process` plug-in, and without it the call has no effect.
   * With `ProposalComponent`, `VM.LoadFile`, `VM.LoadBytes`, and the `Run`, `AsyncRun`, and `Run...Context` methods of a VM load only core modules. For a component, they return `ErrMalformedVersion`.
-  * `RunToolCLI` and `RunUnifiedCLI` load the plugins of the default paths before they start. While a CLI driver runs, `LoadPluginFromPath`, `LoadPluginsDefaultPaths`, and `InitWASINN` wait for it.
+  * `RunToolCLI` and `RunUnifiedCLI` load plugins from the default paths and parse shared plugin options. Other CLI drivers, plugin loading and listing, `InitWASINN`, `NewVM`, `VM.Cleanup`, and `Plugin.CreateModule` wait until the driver returns. `RunCompilerCLI` takes shared access to list plugins for `--version`.
 * Replaced `Configure.SetForceInterpreter` with `RunMode`. A universal WASM file runs its AOT code only in `RunModeAOT`. The default `RunModeInterpreter` ignores the AOT section and interprets the module.
 * A native AOT library loads only in `RunModeAOT`, but v0.14.0 loaded it in any mode. `CompilerOutputNative` and `wasmedge compile x.wasm x.so` make such a library as a .so, .dylib, or .dll file. In the other modes, `VM.LoadFile`, `VM.RunFile`, `VM.RegisterFile`, and `Loader.ParseFile` fail with `ErrMalformedMagic`. The error message says that the file is a native AOT library, which loads only in `RunModeAOT`.
 * In `RunModeAOT`, `Loader.ParseFile` reads a WebAssembly file into memory and parses that copy. If the size of the file changes during the read, it returns `ErrReadError`.

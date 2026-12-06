@@ -5,10 +5,13 @@ package wasmedge
 import (
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/second-state/WasmEdge-go/wasmedge/internal/sigtest"
 )
@@ -288,6 +291,58 @@ func TestRuntimeDriversDoNotCountAsCompilations(t *testing.T) {
 		if counted {
 			t.Errorf("%s counted as a compilation while it ran", name)
 		}
+	}
+}
+
+// TestSignalsReachGoWhileADriverWaitsForPlugins checks that SIGUSR1 reaches Go
+// after a compilation, even if a CLI driver that compiles waits for pluginMu.
+// Another driver can hold pluginMu as long as its program runs. The driver
+// that waits must not count as a compilation yet. If it does, the handlers
+// that LLVM installed for the compilation stay until that program ends. The
+// child process checks, because LLVM installs its handlers only for the first
+// compilation of a process.
+func TestSignalsReachGoWhileADriverWaitsForPlugins(t *testing.T) {
+	if os.Getenv("WASMEDGE_GO_COMPILE_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSignalsReachGoWhileADriverWaitsForPlugins$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "WASMEDGE_GO_COMPILE_CHILD=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child process: %v\n%s", err, out)
+		}
+		return
+	}
+	SetLogOff()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGUSR1)
+	defer signal.Stop(signals)
+	pluginMu.Lock() // as a driver does while its program runs
+	unlock := sync.OnceFunc(pluginMu.Unlock)
+	defer unlock()
+	driven := make(chan error, 1)
+	go func() {
+		_, err := RunCompilerCLI([]string{"wasmedgec", "--version"})
+		driven <- err
+	}()
+	// Give the driver time to reach its wait.
+	time.Sleep(50 * time.Millisecond)
+	compiler, err := NewCompiler(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiler.Close()
+	if err := compiler.CompileBytes(noopModule(), filepath.Join(t.TempDir(), "m.so")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-signals:
+	case <-time.After(3 * time.Second):
+		t.Error("SIGUSR1 did not reach Go")
+	}
+	unlock()
+	if err := <-driven; err != nil {
+		t.Fatal(err)
 	}
 }
 
